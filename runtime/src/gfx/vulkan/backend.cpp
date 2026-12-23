@@ -2205,7 +2205,8 @@ void init() {
 void save_renderer_caches() {
   // Called during orderly shutdown under the renderer execution lock.
   reset_feedback_images();
-  wait_idle();
+  release_stream_out_buffer();
+  wait_idle();  // destroys the deferred buffer
   destroy_gpu_timestamp_queries();
   vk::save_shader_cache();
   save_pipeline_cache();

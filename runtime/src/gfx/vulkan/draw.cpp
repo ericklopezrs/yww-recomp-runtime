@@ -1552,10 +1552,16 @@ VkImageView feedback_view(Surface *source, const uint32_t *textureWords,
   destroy_surface_image(&temporary); // Temporary snapshots remain fence-retired.
   return view;
 }
+// The idle capture buffer, kept from one stream-out draw to the next: allocating and freeing one per
+// capture cost most of the render thread's time. A capture takes it out and puts it back only after
+// flush() has waited for the GPU; any other exit leaves the destructor to defer it like any buffer.
+static Buffer streamOutSpare{};
+
 struct StreamOutCapture {
   struct Span { uint32_t guest = 0, bytes = 0, storageOffset = 0; int32_t shaderBaseBytes = 0; };
   std::array<Span, LATTE_NUM_STREAMOUT_BUFFER> slots{};
-  Buffer storage{};
+  Buffer storage{};        // may be larger than this capture needs
+  VkDeviceSize size = 0;   // bytes of storage this capture binds
   uint32_t verticesPerInstance = 0;
   ~StreamOutCapture() { if (storage.buffer) defer_buffer(storage); }
 };
@@ -1775,7 +1781,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
     for (uint32_t i = 0; i < streamOut->slots.size(); ++i)
       if (sh->dec->streamoutBufferWriteMask[i])
         put(sh->uniforms.offset_streamoutBufferBase[i], streamOut->slots[i].shaderBaseBytes);
-    streamOutInfo = {streamOut->storage.buffer, 0, streamOut->storage.size};
+    streamOutInfo = {streamOut->storage.buffer, 0, streamOut->size};
     auto& write = appendWrite(0);
     write.dstBinding = m.tfStorageBindingPoint;
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1903,11 +1909,16 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   end_encoder();
   rprof::OriginScope origin(rprof::kOrStreamOut);
   rprof::Measure measure(rprof::counter(rprof::kStreamOut), 1, storageSize);
-  capture.storage = create_buffer(storageSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-      VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+  capture.size = std::max<VkDeviceSize>(storageSize, 16);
+  capture.storage = std::exchange(streamOutSpare, {});
+  if (capture.storage.buffer && capture.storage.size < capture.size)
+    defer_buffer(std::exchange(capture.storage, {}));
+  if (!capture.storage.buffer)
+    capture.storage = create_buffer(capture.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
   auto* output = static_cast<uint8_t*>(capture.storage.mapped);
-  memset(output, 0, capture.storage.size);
+  memset(output, 0, capture.size);
   for (const auto& span : capture.slots)
     if (span.bytes) memcpy(output + span.storageOffset, mem::ptr(span.guest), span.bytes);
 
@@ -1962,6 +1973,8 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
           regs[mmSQ_PGM_START_VS], slot, unsigned(changed));
     }
   }
+  // flush() above returned, so the GPU is done with it
+  streamOutSpare = std::exchange(capture.storage, {});
   return nullptr;
 }
 
@@ -2034,7 +2047,12 @@ UploadSlice vertex_window_smoke_snapshot(uint32_t binding,uint32_t address,
                                 windowLength,data,poisonUnused);
 }
 
+void release_stream_out_buffer() {
+  if (streamOutSpare.buffer) defer_buffer(std::exchange(streamOutSpare, {}));
+}
+
 void reset_pipeline_lookup_cache() {
+  streamOutSpare = {};  // a new device: a handle from an earlier one must not be reused
   lastPipelineLookup = {}; pipelineLookaside = {}; samplerMemo = {}; drawBatchState = {};
   streamOutTargets = {};
   streamOutSequence = 0;

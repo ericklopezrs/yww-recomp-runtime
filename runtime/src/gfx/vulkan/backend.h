@@ -154,6 +154,7 @@ void save_pipeline_cache();
 // readbacks and renderer tools; final presentation also waits synchronously.
 void flush_async();
 void reset_pipeline_lookup_cache();
+void release_stream_out_buffer();  // defers the kept stream-out capture buffer for destruction
 uint64_t draw_batch_submissions();
 void vk_check(VkResult result,const char* operation);
 uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags properties);

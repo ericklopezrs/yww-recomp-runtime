@@ -355,7 +355,9 @@ uint32_t register_host(PpcFunc fn, const char* name) {
 extern "C" void ppc_dispatch(Cpu* c) {
     // Debug: WWHD_DISPATCH_TRACE=1 logs indirect dispatches made from the
     // constructor region around f_02B3DB70 (and any dispatch to address 0).
-    if (getenv("WWHD_DISPATCH_TRACE") &&
+    // Read once: getenv scans the whole environment, and this runs on every indirect branch.
+    static const bool trace = getenv("WWHD_DISPATCH_TRACE") != nullptr;
+    if (trace &&
         ((c->lr >= 0x02B38000u && c->lr < 0x02B3E000u) || c->pc == 0))
         LOG("[dispatch] pc=%08X lr=%08X ctr=%08X", c->pc, c->lr, c->ctr);
     PpcFunc f = dispatch::lookup(c->pc);

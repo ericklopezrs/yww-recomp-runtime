@@ -1948,10 +1948,14 @@ static void init_device(std::vector<const char *> extensions,
   }
   if (has_extension(des, "VK_KHR_portability_subset"))
     de.push_back("VK_KHR_portability_subset");
+  // The portability subset (MoltenVK) is a beta extension that newer Vulkan-Headers no longer declare.
+  // Built against those, R.portabilitySubset stays false and its optional features count as present.
+#ifdef VK_KHR_portability_subset
   R.portabilitySubset =
       has_extension(des, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
   VkPhysicalDevicePortabilitySubsetFeaturesKHR portability{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
+#endif
   VkPhysicalDeviceVulkan12Features available12{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
   VkPhysicalDeviceFeatures2 features{
@@ -1969,9 +1973,12 @@ static void init_device(std::vector<const char *> extensions,
     *tail = &available12;
     tail = &available12.pNext;
   }
+#ifdef VK_KHR_portability_subset
   if (R.portabilitySubset)
     *tail = &portability;
+#endif
   vkGetPhysicalDeviceFeatures2(R.physicalDevice, &features);
+#ifdef VK_KHR_portability_subset
   if (R.portabilitySubset) {
     R.imageViewSwizzle = portability.imageViewFormatSwizzle;
     R.imageViewReinterpretation = portability.imageViewFormatReinterpretation;
@@ -1983,6 +1990,7 @@ static void init_device(std::vector<const char *> extensions,
     R.vertexAttributeAccessBeyondStride =
         portability.vertexAttributeAccessBeyondStride;
   }
+#endif
   VkPhysicalDeviceVulkan12Features enabled12{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
   enabled12.samplerMirrorClampToEdge = available12.samplerMirrorClampToEdge;
@@ -2026,8 +2034,10 @@ static void init_device(std::vector<const char *> extensions,
     *tail = &enabled12;
     tail = &enabled12.pNext;
   }
+#ifdef VK_KHR_portability_subset
   if (R.portabilitySubset)
     *tail = &portability;
+#endif
   float priority = 1;
   VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
   qi.queueFamilyIndex = R.queueFamily;

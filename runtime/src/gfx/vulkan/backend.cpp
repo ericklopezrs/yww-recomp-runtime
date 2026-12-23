@@ -303,6 +303,7 @@ Buffer create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
                      VkMemoryPropertyFlags flags, VkMemoryPropertyFlags preferred) {
   Buffer b;
   b.size = std::max<VkDeviceSize>(size, 16);
+  rprof::Measure measure(rprof::counter(rprof::kBufCreate), 1, b.size);
   VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   ci.size = b.size;
   ci.usage = usage;
@@ -720,11 +721,14 @@ void transition_image(Surface *s, VkImageLayout layout,
 static void cleanup_submission(Renderer::Submission& slot) {
   // The submit fence has completed; slices can now be overwritten safely.
   for (auto& block : slot.uploadBlocks) block.used = 0;
-  for (auto b : slot.garbageBuffers) {
-    if (b.mapped)
-      vkUnmapMemory(R.device, b.memory);
-    vkDestroyBuffer(R.device, b.buffer, nullptr);
-    vkFreeMemory(R.device, b.memory, nullptr);
+  if (!slot.garbageBuffers.empty()) {
+    rprof::Measure measure(rprof::counter(rprof::kBufDestroy), slot.garbageBuffers.size());
+    for (auto b : slot.garbageBuffers) {
+      if (b.mapped)
+        vkUnmapMemory(R.device, b.memory);
+      vkDestroyBuffer(R.device, b.buffer, nullptr);
+      vkFreeMemory(R.device, b.memory, nullptr);
+    }
   }
   slot.garbageBuffers.clear();
   buffer_cache_free(slot.garbageCacheRegions);
@@ -749,6 +753,7 @@ static void retire_submission(Renderer::Submission& slot, WaitTiming& timing=sub
   if (!slot.pending) return;
   VkResult status=vkGetFenceStatus(R.device,slot.fence);
   if (status==VK_NOT_READY) {
+    rprof::Measure measure(rprof::wait_cost());
     vk_check(timed_call(timing,[&] {
       return vkWaitForFences(R.device,1,&slot.fence,VK_TRUE,UINT64_MAX);
     },rprof::kWaitGpu),"wait submission retirement");
@@ -760,7 +765,10 @@ static void retire_submission(Renderer::Submission& slot, WaitTiming& timing=sub
 }
 static void activate_submission(size_t index) {
   auto& slot=R.submissions[index];
-  retire_submission(slot);
+  {
+    rprof::OriginScope origin(rprof::g_origin ? rprof::g_origin : rprof::kOrRingSlot);
+    retire_submission(slot);
+  }
   R.activeSubmission=index;
   slot.gpuScopeCount=0;slot.activeRenderScope=UINT32_MAX;
   ++R.submissionGeneration;
@@ -806,7 +814,10 @@ static void submit(VkSemaphore wait = VK_NULL_HANDLE,
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &signal;
   }
-  vk_check(vkQueueSubmit(R.queue, 1, &si, R.fence), "submit graphics");
+  {
+    rprof::Measure measure(rprof::counter(rprof::kSubmits));
+    vk_check(vkQueueSubmit(R.queue, 1, &si, R.fence), "submit graphics");
+  }
   R.recording=false;
   auto& slot=R.submissions[R.activeSubmission];
   static uint64_t nextSubmissionSerial=0;
@@ -831,12 +842,14 @@ void flush_async() {
   submit(VK_NULL_HANDLE,VK_NULL_HANDLE,true);
 }
 void flush() {
+  rprof::Measure measure(rprof::flush_cost());
   if (!R.recording && (!R.garbageBuffers.empty() || !R.garbageImages.empty() ||
                        !R.garbageCacheRegions.empty())) command_buffer();
   submit();
   drain_submissions();
 }
 void wait_idle() {
+  rprof::OriginScope origin(rprof::kOrDrawDone);
   flush();
   vk_check(vkDeviceWaitIdle(R.device), "device idle");
 }
@@ -1133,7 +1146,10 @@ static void present(Screen &s) {
     // the submission that last waited on this semaphore must be done with it
     auto &previous = R.submissions[ap.slot[acquireIndex]];
     if (ap.serial[acquireIndex] && previous.pending && previous.serial == ap.serial[acquireIndex])
+    {
+      rprof::OriginScope origin(rprof::kOrAcquireSlot);
       retire_submission(previous);
+    }
     acquireSemaphore = ap.acquire[acquireIndex];
   }
   VkResult ar = timed_call(timing.acquire, [&] {
@@ -1246,9 +1262,12 @@ static void present(Screen &s) {
   else
     vk_check(pr, "present scan buffer");
 #endif
-  if (!async)
+  if (!async) {
+    rprof::OriginScope origin(rprof::kOrPresent);
+    rprof::Measure measure(rprof::wait_cost());
     vk_check(timed_call(timing.idle, [&] { return vkQueueWaitIdle(R.queue); }, rprof::kWaitGpu),
              "present completion");
+  }
 }
 bool requested_dump_frame(uint64_t frame) {
   static const std::vector<uint64_t> frames = [] {
@@ -1399,8 +1418,10 @@ void swap() {
   // through the same swapchain path.
   if (async_present() && !sampled[0])
     flush_async();
-  else
+  else {
+    rprof::OriginScope origin(rprof::kOrPresent);
     flush();
+  }
   if (sampled[0]) {
     std::vector<float> d = read_signature(0), t = sampled[1] ? read_signature(1) : std::vector<float>{};
     gfx::display_auto_signature(d, sampled[1] ? &t : nullptr, R.frame + 1);

@@ -20,6 +20,7 @@
 #include <windows.h>
 #else
 #include <time.h>
+#include <sys/resource.h>
 #endif
 
 #include "runtime.h"
@@ -67,6 +68,7 @@ uint64_t g_mark = 0;
 int g_upload_kind = kUpOther;
 bool g_track_unique = false;
 uint32_t g_reg_dirty = 0;
+Origin g_origin = kOrNone;
 
 namespace {
 constexpr uint32_t kSampleMask = 63;  // draws and register writes: one call in 64 is timed
@@ -79,6 +81,7 @@ struct Window {
     uint64_t waitNs[kWaits]{}, waitCount[kWaits]{};
     uint64_t idleNs = 0;
     uint64_t draws = 0, drawsSame = 0, drawsFast = 0, drawsOther = 0;
+    Cost waits[kOrigins], flushes[kOrigins], counters[kCounters];
 };
 Window W;
 uint64_t frameUpload[kUploadKinds]{};
@@ -86,6 +89,19 @@ std::array<std::vector<std::pair<uint64_t, uint64_t>>, kUploadKinds> reads;
 std::vector<uint32_t> otherRegs(0x10000);  // changed-value writes of non-buffer registers, this window
 uint64_t windowStart = 0, cpuStart = 0, frameCounter = 0, stepsStart = 0;
 uint32_t sampleCounter[kOps]{};
+
+// user and system CPU time of the calling thread in ns (zeros where not available)
+std::pair<uint64_t, uint64_t> thread_user_sys_ns() {
+#if defined(__linux__)
+    rusage u{};
+    if (getrusage(RUSAGE_THREAD, &u)) return {0, 0};
+    auto ns = [](timeval t) { return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_usec * 1000ull; };
+    return {ns(u.ru_utime), ns(u.ru_stime)};
+#else
+    return {0, 0};
+#endif
+}
+std::pair<uint64_t, uint64_t> userSysStart;
 
 struct ShaderStats {
     uint64_t variants = 0, newPrograms = 0, unusedOnly = 0;
@@ -146,6 +162,10 @@ void add_wait(Wait w, uint64_t ns) {
     W.waitCount[w]++;
 }
 void add_idle(uint64_t ns) { W.idleNs += ns; }
+
+Cost& wait_cost() { return W.waits[g_origin]; }
+Cost& flush_cost() { return W.flushes[g_origin]; }
+Cost& counter(Counter c) { return W.counters[c]; }
 
 bool fast_class_reg(uint32_t reg) {
     // RegDefines.h: mmSQ_ALU_CONSTANT0_0 0xC000; mmSQ_TEX_RESOURCE_WORD0 0xE000 + 0x7E0 (VS uniform
@@ -221,6 +241,7 @@ void frame_end(bool hold) {
     if (!windowStart) {
         windowStart = t;
         cpuStart = thread_cpu_ns();
+        userSysStart = thread_user_sys_ns();
         stepsStart = interp::logic_steps();
         for (auto& v : frameUpload) v = 0;
         for (auto& r : reads) r.clear();
@@ -297,6 +318,34 @@ void frame_end(bool hold) {
         "render thread:%s",
         W.waitNs[kWaitGpu] / 1e6 / frames, W.waitCount[kWaitGpu] / frames, W.waitNs[kWaitAcquire] / 1e6 / frames,
         W.waitNs[kWaitPresent] / 1e6 / frames, syncs.empty() ? " none" : syncs.c_str());
+    {
+        static const char* originNames[kOrigins] = {"other", "stream-out", "readback", "DrawDone", "present", "acquire-slot", "ring-slot"};
+        auto origins = [&](const Cost* costs) {
+            std::string s;
+            for (int o = 0; o < kOrigins; o++) {
+                const Cost& k = costs[o];
+                if (!k.count) continue;
+                snprintf(line, sizeof line, " %s %.2f/frame (%.2f ms, CPU %.2f)", originNames[o], k.count / frames,
+                         k.wallNs / 1e6 / frames, k.cpuNs / 1e6 / frames);
+                s += line;
+            }
+            return s.empty() ? std::string(" none") : s;
+        };
+        const std::string w = origins(W.waits), f = origins(W.flushes);
+        add("[prof] GPU waits by origin:%s", w.c_str());
+        add("[prof] flush() by origin (submit + wait + cleanup):%s", f.c_str());
+        const Cost &so = W.counters[kStreamOut], &su = W.counters[kSubmits], &bc = W.counters[kBufCreate], &bd = W.counters[kBufDestroy];
+        add("[prof] stream-out captures %.2f/frame, %.1f KiB/frame (%.2f ms, CPU %.2f); queue submits %.2f/frame (%.2f ms, CPU %.2f)",
+            so.count / frames, so.bytes / 1024.0 / frames, so.wallNs / 1e6 / frames, so.cpuNs / 1e6 / frames, su.count / frames,
+            su.wallNs / 1e6 / frames, su.cpuNs / 1e6 / frames);
+        add("[prof] buffers created %.2f/frame, %.1f KiB/frame (%.2f ms, CPU %.2f); destroyed %.2f/frame (%.2f ms, CPU %.2f)",
+            bc.count / frames, bc.bytes / 1024.0 / frames, bc.wallNs / 1e6 / frames, bc.cpuNs / 1e6 / frames, bd.count / frames,
+            bd.wallNs / 1e6 / frames, bd.cpuNs / 1e6 / frames);
+        const auto us = thread_user_sys_ns();
+        add("[prof] render thread CPU split ms/frame: user %.2f system %.2f", (us.first - userSysStart.first) / 1e6 / frames,
+            (us.second - userSysStart.second) / 1e6 / frames);
+        userSysStart = us;
+    }
     {
         uint64_t walks = wbWalks.exchange(0), walkNs = wbWalkNs.exchange(0), n = wbCount.exchange(0), bytes = wbBytes.exchange(0),
                  readNs = wbReadNs.exchange(0);

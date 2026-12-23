@@ -1901,6 +1901,8 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr);
   if (!p.pipeline) return "pipeline";
   end_encoder();
+  rprof::OriginScope origin(rprof::kOrStreamOut);
+  rprof::Measure measure(rprof::counter(rprof::kStreamOut), 1, storageSize);
   capture.storage = create_buffer(storageSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
       VK_MEMORY_PROPERTY_HOST_CACHED_BIT);

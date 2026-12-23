@@ -1128,7 +1128,10 @@ static std::vector<uint8_t> read_guest_texels(Surface* img,uint32_t layer,uint32
         barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=b.buffer;barrier.size=VK_WHOLE_SIZE;
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
         transition_image(src,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        flush();  // waits for the GPU
+        {
+            rprof::OriginScope origin(rprof::kOrReadback);
+            flush();  // waits for the GPU
+        }
         const auto* raw=static_cast<const uint8_t*>(b.mapped);
         std::vector<uint8_t> texels(raw,raw+size_t(w)*h*bytes);
         defer_buffer(b);if(src==&temp)destroy_surface_image(&temp);

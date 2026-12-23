@@ -73,6 +73,38 @@ void shader_variant(bool newProgram, bool onlyUnusedUnits, const char* const* gr
 // once per swap (render thread); hold: drawn in an interpolation hold pass
 void frame_end(bool hold);
 
+// ---- render thread: where the GPU waits come from, and what submissions and buffers cost
+// Callers name themselves with an OriginScope; kOrNone is reported as "other".
+enum Origin : int { kOrNone, kOrStreamOut, kOrReadback, kOrDrawDone, kOrPresent, kOrAcquireSlot, kOrRingSlot, kOrigins };
+enum Counter : int { kStreamOut, kSubmits, kBufCreate, kBufDestroy, kCounters };
+struct Cost { uint64_t count = 0, wallNs = 0, cpuNs = 0, bytes = 0; };
+extern Origin g_origin;
+struct OriginScope {
+    Origin saved;
+    explicit OriginScope(Origin o) : saved(g_origin) { g_origin = o; }
+    ~OriginScope() { g_origin = saved; }
+};
+Cost& wait_cost();   // blocked on a fence or an idle queue, for the current origin
+Cost& flush_cost();  // whole flush() calls (submit, wait, cleanup), for the current origin
+Cost& counter(Counter c);
+// adds the wall and thread CPU time of its scope to a Cost
+struct Measure {
+    Cost* cost;
+    uint64_t wall = 0, cpu = 0;
+    explicit Measure(Cost& c, uint64_t count = 1, uint64_t bytes = 0) : cost(enabled() ? &c : nullptr) {
+        if (!cost) return;
+        cost->count += count;
+        cost->bytes += bytes;
+        wall = now_ns();
+        cpu = thread_cpu_ns();
+    }
+    ~Measure() {
+        if (!cost) return;
+        cost->cpuNs += thread_cpu_ns() - cpu;
+        cost->wallNs += now_ns() - wall;
+    }
+};
+
 // ---- game thread
 void add_sync(Sync site, uint64_t ns);
 // GPU results written back to guest memory (linear surfaces the CPU reads, issue #53): the time the

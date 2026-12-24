@@ -25,6 +25,7 @@
 #include "../runtime.h"
 #include "ax_voice_alloc.h"
 
+namespace gx2 { uint64_t flips_presented(); }
 
 namespace {
 
@@ -92,6 +93,8 @@ struct UserProtection {
 std::array<UserProtection, kMaxVoices> g_user_protection{};
 // set on the AX frame thread while it runs the game's audio callbacks
 thread_local bool t_in_ax_callbacks = false;
+// times the audio callbacks found AXUserIsProtected set (the game skips its voice update then)
+std::atomic<uint32_t> g_protected_updates{0};
 uint32_t g_vpb_base = 0;
 uint32_t g_app_frame_cb[64] = {};
 uint32_t g_final_mix_cb[3] = {};
@@ -590,7 +593,67 @@ void output_frame(MixSamples samples) {
     audio::push(pcm, kSamples48);
 }
 
+// debug: WWHD_AUDIO_LOG=1 prints one line a second about output pacing, the queue to the device
+// and the game's voices. Used only by the AX frame thread.
+struct PacingLog {
+    using Clock = std::chrono::steady_clock;
+    static double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
+    static double queue_ms() { return audio::buffered_frames() * 1000.0 / audio::kRate; }
+
+    const bool on = getenv("WWHD_AUDIO_LOG") != nullptr;
+    Clock::time_point since = Clock::now(), last_start{};
+    double queue_min = 1e9, queue_max = 0, gap = 0, worst = 0, core = 0, lock = 0, calls = 0;
+    int frames = 0, burst = 0, burst_max = 0, stalls = 0;
+    uint64_t events = 0, silence = 0, dropped = 0, flips = 0;
+
+    void frame_start(Clock::time_point now) {
+        if (!on) return;
+        const double q = queue_ms();
+        queue_min = std::min(queue_min, q);
+        queue_max = std::max(queue_max, q);
+        if (last_start != Clock::time_point{}) gap = std::max(gap, ms(now - last_start));
+        last_start = now;
+    }
+    // times of one frame: waiting for g_ax_mutex, for the emulated core, in callbacks and mixing
+    void frame_end(double total, double lock_ms, double core_ms, double calls_ms) {
+        if (!on) return;
+        frames++;
+        if (total > worst) worst = total, lock = lock_ms, core = core_ms, calls = calls_ms;
+    }
+    void pace(bool late, bool gave_up) {
+        if (!on) return;
+        burst = late ? burst + 1 : 0;
+        burst_max = std::max(burst_max, burst);
+        stalls += gave_up;
+        const auto now = Clock::now();
+        const double seconds = ms(now - since) / 1000.0;
+        if (seconds < 1.0) return;
+        int held = 0, playing = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_ax_mutex);
+            for (const Voice& v : g_voices) {
+                held += v.acquired;
+                playing += v.acquired && v.state == 1;
+            }
+        }
+        uint64_t silence_now, dropped_now;
+        audio::stats(silence_now, dropped_now);
+        const uint64_t events_now = audio::underrun_events(), flips_now = gx2::flips_presented();
+        LOG("[audio-log] queue %.0f-%.0f ms | underruns %llu (%.0f ms silence), dropped %.0f ms | frames %d/%.0f, "
+            "back to back %d, stalls over 30 ms %d, longest gap %.1f ms | worst frame %.1f ms (lock %.1f, core wait %.1f, "
+            "callbacks %.1f) | voices %d held %d playing | voice updates skipped %u | game %.0f fps",
+            queue_min, queue_max, (unsigned long long)(events_now - events), (silence_now - silence) * 1000.0 / audio::kRate,
+            (dropped_now - dropped) * 1000.0 / audio::kRate, frames, seconds * 1000.0 / ms(kFramePeriod), burst_max, stalls,
+            gap, worst, lock, core, calls, held, playing, g_protected_updates.exchange(0), (flips_now - flips) / seconds);
+        since = now;
+        events = events_now, silence = silence_now, dropped = dropped_now, flips = flips_now;
+        queue_min = 1e9, queue_max = 0, gap = 0, worst = 0, core = 0, lock = 0, calls = 0;
+        frames = 0, burst_max = 0, stalls = 0;
+    }
+};
+
 void frame_thread() {
+    PacingLog pacing;
     Cpu* c = threads::make_service_cpu("AX frame", 0x20000);
     host::set_thread_name("AX frame");
     threads::set_service_core(0);  // the game's audio threads live on core 0
@@ -601,10 +664,15 @@ void frame_thread() {
         double stretch = 1.0 + std::clamp(level * 0.05, -0.05, 0.05);
         next += std::chrono::microseconds((int64_t)(3000 * stretch));
         threads::service_begin();  // a save state waits until the frame is done (voices, callbacks)
+        const auto start = PacingLog::Clock::now();
+        pacing.frame_start(start);
         update_output_mode();  // the game's output device: TV, or TV + GamePad (Off-TV Play)
         bool has_callbacks;
+        double lock_ms, core_ms, calls_ms;
         {
+            const auto before_lock = PacingLog::Clock::now();
             std::lock_guard<std::mutex> lk(g_ax_mutex);
+            lock_ms = PacingLog::ms(PacingLog::Clock::now() - before_lock);
             process_voices();
             const auto registered = [](const auto& callbacks) {
                 return std::any_of(std::begin(callbacks), std::end(callbacks), [](uint32_t fn) { return fn != 0; });
@@ -614,7 +682,10 @@ void frame_thread() {
         }
         MixSamples samples;
         {
-            FrameCallbacks callbacks(c, has_callbacks);
+            const auto before_core = PacingLog::Clock::now();
+            FrameCallbacks callbacks(c, has_callbacks);  // takes an emulated core
+            const auto with_core = PacingLog::Clock::now();
+            core_ms = PacingLog::ms(with_core - before_core);
             run_aux_callbacks(callbacks);
             if (callbacks.enabled()) {
                 uint32_t cbs[64];
@@ -625,13 +696,18 @@ void frame_thread() {
                 for (uint32_t cb : cbs) callbacks.call(cb);
             }
             samples = prepare_output_frame(callbacks);
+            calls_ms = PacingLog::ms(PacingLog::Clock::now() - with_core);
         }
         output_frame(samples);
         g_aux_frame = 1 - g_aux_frame;
         threads::service_end();
+        pacing.frame_end(PacingLog::ms(PacingLog::Clock::now() - start), lock_ms, core_ms, calls_ms);
+        const bool late = PacingLog::Clock::now() >= next;
         std::this_thread::sleep_until(next);
         auto now = std::chrono::steady_clock::now();
-        if (now - next > std::chrono::milliseconds(30)) next = now;  // don't try to catch up after a stall
+        const bool gave_up = now - next > std::chrono::milliseconds(30);
+        if (gave_up) next = now;  // don't try to catch up after a stall
+        pacing.pace(late, gave_up);
     }
 }
 
@@ -775,8 +851,10 @@ HLE(snd_core, AXUserEnd) {
 
 HLE(snd_core, AXUserIsProtected) {
     std::lock_guard<std::mutex> lk(g_ax_mutex);
-    ret(c, std::any_of(g_user_protection.begin(), g_user_protection.end(),
-                       [](const UserProtection& entry) { return entry.depth != 0; }));
+    const bool protect = std::any_of(g_user_protection.begin(), g_user_protection.end(),
+                                     [](const UserProtection& entry) { return entry.depth != 0; });
+    if (protect && t_in_ax_callbacks) g_protected_updates++;
+    ret(c, protect);
 }
 
 HLE(snd_core, AXCheckVoiceOffsets) {

@@ -11,6 +11,7 @@ void push(const int16_t* stereo, int frames);   // interleaved L/R
 int buffered_frames();                          // frames queued for the device
 int target_frames();                            // latency the producer should aim for
 void stats(uint64_t& underrun, uint64_t& dropped);  // frames of silence inserted / frames discarded
+uint64_t underrun_events();                     // device requests that found too little queued
 void flush();                                   // drop what is queued (a save state was loaded)
 
 uint32_t dump_frames();                         // frames written to WWHD_AUDIO_DUMP so far

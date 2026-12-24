@@ -34,7 +34,7 @@ AudioComponentInstance g_unit = nullptr;
 SDL_AudioStream* g_unit = nullptr;
 #endif
 
-std::atomic<uint64_t> g_underrun{0}, g_dropped{0};
+std::atomic<uint64_t> g_underrun{0}, g_dropped{0}, g_underrun_events{0};
 
 FILE* g_dump = nullptr;
 uint32_t g_dump_frames = 0;
@@ -75,6 +75,7 @@ void pull(int16_t* out,uint32_t frames) {
     if (n < frames) {  // underrun: silence
         memset(out + n * 2, 0, (frames - n) * 4);
         g_underrun += frames - n;
+        g_underrun_events++;
     }
     g_read.store(r + n, std::memory_order_release);
 }
@@ -175,6 +176,8 @@ int buffered_frames() {
 }
 
 int target_frames() { return kTarget; }
+
+uint64_t underrun_events() { return g_underrun_events; }
 
 void flush() { g_flush = true; }
 

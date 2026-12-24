@@ -90,7 +90,8 @@ struct UserProtection {
     uint32_t depth = 0;
 };
 std::array<UserProtection, kMaxVoices> g_user_protection{};
-std::atomic<bool> g_processing_frame{false};
+// set on the AX frame thread while it runs the game's audio callbacks
+thread_local bool t_in_ax_callbacks = false;
 uint32_t g_vpb_base = 0;
 uint32_t g_app_frame_cb[64] = {};
 uint32_t g_final_mix_cb[3] = {};
@@ -364,10 +365,10 @@ constexpr int kDrcAuxIdleFrames = 1000;  // 3 s
 struct FrameCallbacks {
     FrameCallbacks(Cpu* cpu, bool enabled)
         : cpu(cpu), active(enabled), took_core(enabled && threads::ensure_core()) {
-        g_processing_frame = true;
+        t_in_ax_callbacks = true;
     }
     ~FrameCallbacks() {
-        g_processing_frame = false;
+        t_in_ax_callbacks = false;
         if (took_core) threads::release_core();
     }
     FrameCallbacks(const FrameCallbacks&) = delete;
@@ -737,11 +738,13 @@ HLE(sndcore2, AXGetSwapProfile) {
     ret(c, 0);
 }
 
-// Cemu's legacy AX API tracks nesting by OSThread and reports protection
-// globally. Frame processing (including guest audio callbacks) returns -2.
+// The legacy AX API tracks nesting by OSThread and reports protection globally. Calls from inside
+// the audio callbacks return -2. Only those: a game thread must get its AXUserEnd through even
+// while a frame is being processed, or its protection stays up and the game's sound library (which
+// skips every voice update while AXUserIsProtected) stops advancing streams and ending sounds.
 HLE(snd_core, AXUserBegin) {
     std::lock_guard<std::mutex> lk(g_ax_mutex);
-    if (g_processing_frame) { ret(c, -2); return; }
+    if (t_in_ax_callbacks) { ret(c, -2); return; }
     const uint32_t thread = threads::current_thread();
     UserProtection* free = nullptr;
     for (auto& entry : g_user_protection) {
@@ -758,7 +761,7 @@ HLE(snd_core, AXUserBegin) {
 
 HLE(snd_core, AXUserEnd) {
     std::lock_guard<std::mutex> lk(g_ax_mutex);
-    if (g_processing_frame) { ret(c, -2); return; }
+    if (t_in_ax_callbacks) { ret(c, -2); return; }
     const uint32_t thread = threads::current_thread();
     for (auto& entry : g_user_protection) {
         if (entry.depth && entry.thread == thread) {

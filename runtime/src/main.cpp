@@ -297,7 +297,7 @@ int main(int argc, char** argv) {
     }
     install_crash_handler();
     // which build on which system: also in crash logs (their last log lines)
-    LOG("[boot] Twilight Princess HD %s (%s), %s", build::version(), build::commit(), reporthdr::os_description().c_str());
+    LOG("[boot] yww-recomp %s (%s), %s", build::version(), build::commit(), reporthdr::os_description().c_str());
     // test aid: WWHD_TEST_HOST_CRASH=1 crashes inside a system library (strlen of a bad pointer), so
     // the crash log's module names can be checked (CTest crash_log_module, runtime/tools/crash_log_test.cmake)
     if (getenv("WWHD_TEST_HOST_CRASH")) {

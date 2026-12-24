@@ -23,6 +23,7 @@
 #include "../audio_output_mode.h"
 #include "../audio_out.h"
 #include "../runtime.h"
+#include "ax_voice_alloc.h"
 
 
 namespace {
@@ -35,7 +36,7 @@ constexpr auto kFramePeriod = std::chrono::microseconds(3000);
 
 // AXVPB (guest) offsets
 constexpr uint32_t kVpbIndex = 0x00, kVpbState = 0x04, kVpbPriority = 0x1C, kVpbCallback = 0x20, kVpbUser = 0x24,
-                   kVpbOffsets = 0x34, kVpbCallbackEx = 0x48;
+                   kVpbOffsets = 0x34, kVpbCallbackEx = 0x48, kVpbDropReason = 0x4C;
 constexpr uint32_t kVpbSize = 0x58;
 
 enum Format : uint16_t { ADPCM = 0, PCM16 = 0x0A, PCM8 = 0x19 };
@@ -81,6 +82,9 @@ struct Voice {
 
 std::mutex g_ax_mutex;
 Voice g_voices[kMaxVoices];
+// voice allocation state, host side only (not in Voice: its layout is part of save states)
+uint64_t g_voice_order[kMaxVoices] = {}, g_voice_order_next = 0;
+bool g_voice_dropping[kMaxVoices] = {};
 struct UserProtection {
     uint32_t thread = 0;
     uint32_t depth = 0;
@@ -684,6 +688,8 @@ void ax_ss_load(ss::Reader& r) {
     if (!r.at_end()) g_drc = r.pod<DrcState>();
     g_user_protection = {};
     if (!r.at_end()) g_user_protection = r.pod<decltype(g_user_protection)>();
+    memset(g_voice_order, 0, sizeof g_voice_order);
+    memset(g_voice_dropping, 0, sizeof g_voice_dropping);
     memset(g_up_hist, 0, sizeof g_up_hist);
     memset(g_drc_up_hist, 0, sizeof g_drc_up_hist);
     memset(g_post_hist, 0, sizeof g_post_hist);
@@ -697,6 +703,8 @@ static void ax_init() {
     g_vpb_base = mem::runtime_alloc(kVpbSize * kMaxVoices, 32);
     for (int i = 0; i < kMaxVoices; i++) {
         g_voices[i] = Voice{};
+        g_voice_order[i] = 0;
+        g_voice_dropping[i] = false;
         memset(g_drc.mix[i], 0, sizeof g_drc.mix[i]);
         g_voices[i].vpb = g_vpb_base + i * kVpbSize;
         st32(g_voices[i].vpb + kVpbIndex, i);
@@ -953,6 +961,47 @@ static void sound_trace_env() {
     if (const char* e = getenv("WWHD_SOUND_TRACE")) ax::start_sound_trace(e, 60.0);
 }
 
+// g_ax_mutex held: reset slot i and hand it to a new owner
+static void give_voice(int i, uint32_t priority, uint32_t callback_ex, uint32_t user) {
+    Voice& v = g_voices[i];
+    const uint32_t vpb = v.vpb;
+    v = Voice{};
+    memset(g_drc.mix[i], 0, sizeof g_drc.mix[0]);
+    v.vpb = vpb;
+    v.acquired = true;
+    g_voice_order[i] = ++g_voice_order_next;
+    st32(vpb + kVpbState, 0);
+    st32(vpb + kVpbPriority, priority);
+    st32(vpb + kVpbCallback, 0);
+    st32(vpb + kVpbCallbackEx, callback_ex);
+    st32(vpb + kVpbUser, user);
+}
+
+// g_ax_mutex held: all voices are taken. At most one line every 5 s. "playing" far below the
+// number held would point to voices that are never freed.
+static void log_voice_pressure(const ax_alloc::Slot* slots, bool dropped) {
+    static uint32_t drops = 0, refused = 0;
+    static uint64_t last = 0;
+    (dropped ? drops : refused)++;
+    const uint64_t t = timebase::now();
+    if (last && t - last < 5 * timebase::kTicksPerSec) return;
+    last = t;
+    int held = 0, playing = 0, by_priority[ax_alloc::kPriorityMax + 1] = {};
+    for (int i = 0; i < kMaxVoices; i++) {
+        if (!slots[i].acquired) continue;
+        held++;
+        playing += g_voices[i].state == 1;
+        by_priority[std::min(slots[i].priority, ax_alloc::kPriorityMax)]++;
+    }
+    char buf[400];
+    int n = snprintf(buf, sizeof buf, "[ax] voices full: %d held, %d playing, %u dropped, %u refused; priority:count", held,
+                     playing, drops, refused);
+    for (uint32_t p = 0; p <= ax_alloc::kPriorityMax; p++)
+        if (by_priority[p] && n < (int)sizeof buf) n += snprintf(buf + n, sizeof buf - n, " %u:%d", p, by_priority[p]);
+    LOG("%s", buf);
+    drops = refused = 0;
+}
+
 HLE(sndcore2, AXAcquireVoiceEx) {
     ax_stat(0);
     sound_trace_env();
@@ -985,29 +1034,51 @@ HLE(sndcore2, AXAcquireVoiceEx) {
         }
     }
     // (priority, callbackEx, userParam)
-    std::lock_guard<std::mutex> lk(g_ax_mutex);
-    for (Voice& v : g_voices) {
-        if (v.acquired) continue;
-        uint32_t vpb = v.vpb;
-        v = Voice{};
-        memset(g_drc.mix[&v - g_voices], 0, sizeof g_drc.mix[0]);
-        v.vpb = vpb;
-        v.acquired = true;
-        st32(vpb + kVpbState, 0);
-        st32(vpb + kVpbPriority, arg(c, 0));
-        st32(vpb + kVpbCallback, 0);
-        st32(vpb + kVpbCallbackEx, arg(c, 1));
-        st32(vpb + kVpbUser, arg(c, 2));
-        ret(c, vpb);
-        return;
+    const uint32_t priority = std::clamp(arg(c, 0), ax_alloc::kPriorityMin, ax_alloc::kPriorityMax);
+    const uint32_t callback_ex = arg(c, 1), user = arg(c, 2);
+    int i;
+    uint32_t vpb, old_callback, old_callback_ex, old_user;
+    {
+        std::lock_guard<std::mutex> lk(g_ax_mutex);
+        ax_alloc::Slot slots[kMaxVoices];
+        for (int k = 0; k < kMaxVoices; k++)
+            slots[k] = {g_voices[k].acquired, g_voice_dropping[k],
+                        g_voices[k].acquired ? ld32(g_voices[k].vpb + kVpbPriority) : 0, g_voice_order[k]};
+        bool steal;
+        i = ax_alloc::pick(slots, kMaxVoices, priority, steal);
+        if (i < 0 || steal) log_voice_pressure(slots, i >= 0);
+        if (i < 0) {
+            ret(c, 0);
+            return;
+        }
+        if (!steal) {
+            give_voice(i, priority, callback_ex, user);
+            ret(c, g_voices[i].vpb);
+            return;
+        }
+        // Take the voice from its owner: silence it, then tell the owner before it is reused.
+        g_voice_dropping[i] = true;
+        g_voices[i].state = 0;
+        vpb = g_voices[i].vpb;
+        old_callback = ld32(vpb + kVpbCallback);
+        old_callback_ex = ld32(vpb + kVpbCallbackEx);
+        old_user = ld32(vpb + kVpbUser);
+        st32(vpb + kVpbDropReason, 0);
     }
-    LOG("[ax] out of voices");
-    ret(c, 0);
+    // game code, on the acquiring thread, without g_ax_mutex: it may call back into AX
+    if (old_callback) guest_call(c, old_callback, {vpb});
+    if (old_callback_ex) guest_call(c, old_callback_ex, {vpb, old_user, 0});
+    std::lock_guard<std::mutex> lk(g_ax_mutex);
+    g_voice_dropping[i] = false;
+    give_voice(i, priority, callback_ex, user);
+    ret(c, vpb);
 }
 HLE(sndcore2, AXFreeVoice) {
     ax_stat(1);
     std::lock_guard<std::mutex> lk(g_ax_mutex);
     if (Voice* v = voice(arg(c, 0))) {
+        // a drop callback freeing its own voice: it already belongs to the new owner
+        if (g_voice_dropping[v - g_voices]) return;
         v->acquired = false;
         v->state = 0;
         st32(v->vpb + kVpbState, 0);
@@ -1233,9 +1304,15 @@ HLE(sndcore2, AXComputeLpfCoefs) {
     st16(arg(c, 1), 0x7FFF - r);
     st16(arg(c, 2), r);
 }
-// the remote speaker and voice priorities don't affect the output
 HLE(sndcore2, AXSetVoicePriority) {
-    ax_stat(14);}
+    ax_stat(14);
+    std::lock_guard<std::mutex> lk(g_ax_mutex);
+    Voice* v = voice(arg(c, 0));
+    if (!v || !v->acquired || g_voice_dropping[v - g_voices]) return;
+    st32(v->vpb + kVpbPriority, std::clamp(arg(c, 1), ax_alloc::kPriorityMin, ax_alloc::kPriorityMax));
+    g_voice_order[v - g_voices] = ++g_voice_order_next;  // newest of its new priority
+}
+// the remote speaker does not affect the output
 HLE(sndcore2, AXSetVoiceMixerSelect) { ret(c, 0); }
 HLE(sndcore2, AXSetVoiceRmtOn) {}
 HLE(sndcore2, AXSetVoiceRmtIIR) {}
@@ -1269,6 +1346,7 @@ HLE_SND_CORE_ALIAS(AXAcquireVoiceEx);
 HLE_SND_CORE_ALIAS(AXFreeVoice);
 HLE_SND_CORE_ALIAS(AXSetVoiceState);
 HLE_SND_CORE_ALIAS(AXSetVoiceType);
+HLE_SND_CORE_ALIAS(AXSetVoicePriority);
 HLE_SND_CORE_ALIAS(AXSetVoiceOffsets);
 HLE_SND_CORE_ALIAS(AXGetVoiceOffsets);
 HLE_SND_CORE_ALIAS(AXSetVoiceLoop);

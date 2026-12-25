@@ -78,12 +78,17 @@ constexpr size_t maxCacheBytes = 128u * 1024u * 1024u;
 constexpr size_t maxSourceBytes = 4u * 1024u * 1024u;
 constexpr size_t maxSpirvWords = 1024u * 1024u;
 constexpr size_t maxCacheEntries = 65536;
-struct DiskShader {
+// The text and module of an entry never change once stored: they are shared, so the snapshot a
+// checkpoint takes on the render thread copies pointers instead of the whole cache.
+struct DiskBlob {
     std::string source;
     std::vector<uint32_t> words;
+};
+struct DiskShader {
+    std::shared_ptr<const DiskBlob> blob;
     bool vertex;
     bool fromDisk = false, used = false;
-    size_t record_bytes() const { return 20 + source.size() + words.size() * 4; }
+    size_t record_bytes() const { return 20 + blob->source.size() + blob->words.size() * 4; }
 };
 std::unordered_map<uint64_t, DiskShader> diskShaders;
 std::vector<uint64_t> evictionCandidates;
@@ -138,14 +143,16 @@ bool decode_disk_cache(const std::vector<uint8_t>& file,
         DiskShader entry;
         entry.vertex=stage!=0;
         entry.fromDisk=true;
-        entry.source.assign(reinterpret_cast<const char*>(file.data()+pos),size_t(sourceLength));
+        auto blob=std::make_shared<DiskBlob>();
+        blob->source.assign(reinterpret_cast<const char*>(file.data()+pos),size_t(sourceLength));
         pos+=sourceLength;
-        entry.words.reserve(size_t(wordCount));
+        blob->words.reserve(size_t(wordCount));
         for(uint64_t j=0;j<wordCount;++j) {
             uint64_t word; if(!cache_take(file,pos,word,4)) return false;
-            entry.words.push_back(uint32_t(word));
+            blob->words.push_back(uint32_t(word));
         }
-        if(!cache_spirv_valid(entry.words) || !decoded.emplace(key,std::move(entry)).second) return false;
+        entry.blob=std::move(blob);
+        if(!cache_spirv_valid(entry.blob->words) || !decoded.emplace(key,std::move(entry)).second) return false;
     }
     if(pos!=file.size()) return false;
     result=std::move(decoded); return true;
@@ -821,9 +828,9 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     uint64_t spirvKey=cache_checksum(reinterpret_cast<const uint8_t*>(shader->glsl.data()),shader->glsl.size()) ^
         cache_fingerprint() ^ (vertex ? 0x9E3779B97F4A7C15ull : 0xD1B54A32D192ED03ull);
     auto cached=diskShaders.find(spirvKey);
-    if(cached!=diskShaders.end() && cached->second.vertex==vertex && cached->second.source==shader->glsl) {
+    if(cached!=diskShaders.end() && cached->second.vertex==vertex && cached->second.blob->source==shader->glsl) {
         cached->second.used=true;
-        shader->spirv=cached->second.words;
+        shader->spirv=cached->second.blob->words;
         if(cached->second.fromDisk) ++stats.diskHits;
         else ++stats.spirvReuseHits;
     } else {
@@ -851,7 +858,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
                 diskShaders.erase(victim);
             }
             if(fits()) {
-                diskShaders.insert_or_assign(spirvKey,DiskShader{shader->glsl,shader->spirv,vertex,false,true});
+                diskShaders.insert_or_assign(spirvKey,DiskShader{std::make_shared<const DiskBlob>(DiskBlob{shader->glsl,shader->spirv}),vertex,false,true});
                 diskBytes=diskBytes-oldBytes+newBytes;
                 ++diskRevision;
                 diskDirty=!diskPath.empty();
@@ -916,9 +923,9 @@ DiskSaveResult write_shader_snapshot(DiskSnapshot snapshot,std::string path,uint
         payload.reserve(expected);
         for(const auto& [key,entry]:snapshot) {
             cache_put(payload,key,8); cache_put(payload,entry.vertex,4);
-            cache_put(payload,entry.source.size(),4); cache_put(payload,entry.words.size(),4);
-            payload.insert(payload.end(),entry.source.begin(),entry.source.end());
-            for(uint32_t word:entry.words) cache_put(payload,word,4);
+            cache_put(payload,entry.blob->source.size(),4); cache_put(payload,entry.blob->words.size(),4);
+            payload.insert(payload.end(),entry.blob->source.begin(),entry.blob->source.end());
+            for(uint32_t word:entry.blob->words) cache_put(payload,word,4);
         }
         std::vector<uint8_t> header={'W','W','V','K','S','C','0','2'};
         cache_put(header,cache_fingerprint(),8); cache_put(header,payload.size(),8);

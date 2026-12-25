@@ -73,7 +73,8 @@ struct WaitTiming { uint64_t count = 0, ns = 0; };
 struct PresentTiming { WaitTiming acquire, present, idle; };
 WaitTiming submitWait, presentSubmitWait;
 PresentTiming screenTiming[2];
-constexpr size_t maxPipelineCacheBytes = 64u * 1024u * 1024u;
+// A larger cache is neither saved nor loaded; 800 shader variants already take 64 MiB on NVIDIA.
+constexpr size_t maxPipelineCacheBytes = 256u * 1024u * 1024u;
 std::string pipelineCachePath;
 uint64_t pipelineCacheAttemptFrame = 0;
 bool compatible_pipeline_cache(const std::vector<uint8_t>& bytes) {

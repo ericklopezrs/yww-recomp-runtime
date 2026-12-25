@@ -74,7 +74,8 @@ uint64_t hash_bytes(const void* bytes, size_t size, uint64_t hash = 0x9E3779B97F
 // Bump this compile recipe whenever compilation options/defaults change.
 constexpr char cacheRecipe[] = "WWVKSC02:glsl450:vk1.1:spv1.3:noopt:resources1:"
     GLSLANG_VERSION_FLAVOR;
-constexpr size_t maxCacheBytes = 128u * 1024u * 1024u;
+// Entries average 170 KiB (unoptimized SPIR-V plus its GLSL): 800 of them filled the former 128 MiB.
+constexpr size_t maxCacheBytes = 512u * 1024u * 1024u;
 constexpr size_t maxSourceBytes = 4u * 1024u * 1024u;
 constexpr size_t maxSpirvWords = 1024u * 1024u;
 constexpr size_t maxCacheEntries = 65536;

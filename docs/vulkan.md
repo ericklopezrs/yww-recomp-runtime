@@ -209,7 +209,7 @@ Completion is polled on the render thread. Shaders discovered during a save rema
 dirty for a later snapshot, and failed writes remain eligible for retry. Orderly
 window close joins any worker and saves the latest records before exiting. Forced
 termination can leave the most recent additions unsaved. Files and live canonical
-entries are bounded to 128 MiB. New programs compile once when
+entries are bounded to 512 MiB. New programs compile once when
 encountered; this does not precompute every unvisited scene or warm all device
 pipelines before gameplay.
 

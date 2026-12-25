@@ -196,17 +196,33 @@ struct PipelineCacheWriteResult {
   std::string error;
 };
 std::future<PipelineCacheWriteResult> pipelineCacheWrite;
-// File work owns immutable bytes and a copied path. It never accesses Vulkan
-// objects, renderer state, or render-thread logging.
-PipelineCacheWriteResult write_pipeline_cache(std::vector<uint8_t> bytes,
+// The worker reads the pipeline cache itself and owns a copied path; it accesses
+// no renderer state and no render-thread logging. vkGetPipelineCacheData needs no
+// external synchronization (the cache is created without
+// EXTERNALLY_SYNCHRONIZED), so it may run while the render thread creates
+// pipelines. On the render thread it cost about 20 ms for a 64 MiB cache.
+PipelineCacheWriteResult write_pipeline_cache(VkDevice device,
+                                              VkPipelineCache cache,
                                               std::string path,
                                               uint64_t revision,
                                               uint64_t changedFrame) {
   PipelineCacheWriteResult result;
-  result.revision=revision;result.changedFrame=changedFrame;result.size=bytes.size();
+  result.revision=revision;result.changedFrame=changedFrame;
   auto start=std::chrono::steady_clock::now();
   std::string temporary;
   try {
+    size_t size=0;
+    if (vkGetPipelineCacheData(device,cache,&size,nullptr)!=VK_SUCCESS ||
+        size<16+VK_UUID_SIZE || size>maxPipelineCacheBytes)
+      throw std::runtime_error("pipeline cache size "+std::to_string(size)+" not saved");
+    std::vector<uint8_t> bytes(size);
+    // VK_INCOMPLETE: pipelines were added between the calls; a later checkpoint retries.
+    if (vkGetPipelineCacheData(device,cache,&size,bytes.data())!=VK_SUCCESS)
+      throw std::runtime_error("pipeline cache grew while it was read");
+    bytes.resize(size);
+    result.size=size;
+    if (!compatible_pipeline_cache(bytes))
+      throw std::runtime_error("pipeline cache header does not match the device");
     auto wrapper=pipeline_cache_wrapper(bytes);
     result.checksumMs=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-start).count();
@@ -254,17 +270,8 @@ void poll_pipeline_cache_write(bool wait) {
 void start_pipeline_cache_write() {
   if (pipelineCacheWrite.valid() || !R.pipelineCache ||
       !R.pipelineCacheDirty || pipelineCachePath.empty()) return;
-  // This is the only Vulkan cache read, serialized with pipeline creation on
-  // the render thread. Worker serialization/checksum never holds that thread.
-  size_t size=0;
-  if (vkGetPipelineCacheData(R.device,R.pipelineCache,&size,nullptr)!=VK_SUCCESS ||
-      size<16+VK_UUID_SIZE || size>maxPipelineCacheBytes) return;
-  std::vector<uint8_t> bytes(size);
-  if (vkGetPipelineCacheData(R.device,R.pipelineCache,&size,bytes.data())!=VK_SUCCESS) return;
-  bytes.resize(size);
-  if (!compatible_pipeline_cache(bytes)) return;
   pipelineCacheWrite=std::async(std::launch::async,write_pipeline_cache,
-      std::move(bytes),pipelineCachePath,R.pipelineCreates,R.pipelineCacheChangedFrame);
+      R.device,R.pipelineCache,pipelineCachePath,R.pipelineCreates,R.pipelineCacheChangedFrame);
 }
 void checkpoint_pipeline_cache() try {
   poll_pipeline_cache_write(false);

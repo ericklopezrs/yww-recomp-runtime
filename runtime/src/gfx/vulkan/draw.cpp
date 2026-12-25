@@ -1,4 +1,5 @@
 // Vulkan draw submission. Guest state conventions follow Cemu (MPL-2.0).
+#include "shader_timing.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
@@ -616,6 +617,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   if(preparation_stats_enabled())++R.cpuPreparation.pipelineMapLookups;
   if (auto it = pipelines.find(key); it != pipelines.end())
     return remember(it->second);
+  stime::PipelineTimer timing{R.frame, vs->key, ps ? ps->key : 0};
   Pipeline p;
   vk::Shader *shaders[] = {vs, ps};
   uint32_t uniformBindings = 0;
@@ -664,6 +666,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
            "pipeline layout");
   VkShaderModule modules[2]{};
   VkPipelineShaderStageCreateInfo stages[2]{};
+  const stime::Stamp modulesStart = stime::now();
   for (int i = 0; i < stageCount; i++) {
     VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mc.codeSize = shaders[i]->spirv.size() * 4;
@@ -676,6 +679,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     stages[i].module = modules[i];
     stages[i].pName = "main";
   }
+  timing.modules = stime::wall_ms(modulesStart, stime::now());
   std::vector<VkVertexInputBindingDescription> bindings;
   std::vector<VkVertexInputAttributeDescription> attributes;
   p.trimFetch = fs;
@@ -937,6 +941,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   ci.pDynamicState = &dy;
   ci.layout = p.layout;
   const auto pipelineStarted = std::chrono::steady_clock::now();
+  const stime::Stamp createStart = stime::now();
   auto result = vkCreateGraphicsPipelines(R.device, R.pipelineCache, 1, &ci,
                                           nullptr, &p.pipeline);
   R.pipelineCreateNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -982,6 +987,10 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
         (unsigned long long)vs->key, (unsigned long long)ps->key, replaced,
         result == VK_SUCCESS ? "built" : error.empty() ? "still fails" : error.c_str());
   }
+  // includes the retry above
+  const stime::Stamp createDone = stime::now();
+  timing.create = stime::wall_ms(createStart, createDone);
+  timing.createCpu = stime::cpu_ms(createStart, createDone);
   for (auto m : modules)
     vkDestroyShaderModule(R.device, m, nullptr);
   if (result != VK_SUCCESS && result != VK_ERROR_OUT_OF_HOST_MEMORY &&

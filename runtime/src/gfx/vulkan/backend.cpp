@@ -4,6 +4,7 @@
 #if defined(__APPLE__) && !defined(WWHD_SDL_HOST)
 #define VK_USE_PLATFORM_METAL_EXT  // VK_EXT_metal_surface: AppKit views' CAMetalLayers
 #endif
+#include "shader_timing.h"
 #include "backend.h"
 #include "buffer_cache.h"
 #include "render_prof.h"
@@ -1466,6 +1467,7 @@ void swap() {
   perf_hint::frame_done();
   checkpoint_pipeline_cache();
   vk::checkpoint_shader_cache(R.frame);
+  stime::end_frame(R.frame);
   latch_res_scale();
   if (perf_enabled() || cpu_only_stats_enabled()) {
     static auto start = std::chrono::steady_clock::now();

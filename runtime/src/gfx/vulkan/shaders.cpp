@@ -6,6 +6,7 @@
 #include "gfx/area_sample.h"
 #include "exact_state_memo.h"
 #include "render_prof.h"
+#include "shader_timing.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
@@ -187,6 +188,8 @@ void initialize_disk_cache() {
     } catch(...) { diskShaders.clear(); evictionCandidates.clear(); }
     stats.diskLoadNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now()-start).count();
+    if(stime::enabled())
+        LOG("[shader-timing] disk cache load %.1f ms (%zu entries)",stats.diskLoadNs/1e6,diskShaders.size());
 }
 
 uint64_t program_hash(uint32_t address, uint32_t size, uint64_t frame) {
@@ -769,7 +772,9 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
             return remember(it->second);
         }
     }
+    initialize_disk_cache();  // loaded once, outside the timings below
     auto started = std::chrono::steady_clock::now();
+    const stime::Stamp timingStart = stime::now();
     struct CompileTimer {
         std::chrono::steady_clock::time_point start;
         ~CompileTimer() {
@@ -816,6 +821,8 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
             ++stats.variantAliases;
             free_decompiler(shader->dec);
             variants.emplace(key, it->second);
+            const stime::Stamp done = stime::now();
+            stime::translation(frame, vertex, address, key, timingStart, done, done, "shared");
             return remember(it->second);
         }
     shader->key = key;
@@ -823,7 +830,8 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     variants.emplace(key, shader);
     shadersByOutput.emplace(output, shader);
     remember(shader);
-    initialize_disk_cache();
+    const stime::Stamp glslDone = stime::now();
+    const char* spirvSource = "cached";
     // Guest variants retain distinct metadata, but identical final GLSL shares
     // compilation even with persistence disabled. Exact source checks collisions.
     uint64_t spirvKey=cache_checksum(reinterpret_cast<const uint8_t*>(shader->glsl.data()),shader->glsl.size()) ^
@@ -836,6 +844,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
         else ++stats.spirvReuseHits;
     } else {
         auto compileStart=std::chrono::steady_clock::now();
+        spirvSource = "compiled";
         shader->spirv = compile_glsl(shader->glsl, vertex, &shader->error);
         ++stats.spirvCompiles;
         stats.spirvCompileNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -867,6 +876,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
             }
         }
     }
+    stime::translation(frame, vertex, address, key, timingStart, glslDone, stime::now(), spirvSource);
     // Pipelines need only the module and its resource mapping: shaders whose SPIR-V and mapping
     // are identical (their GLSL can still differ, e.g. in comments) share pipelines; their
     // draw-time metadata (uniform remapping, samplers) stays their own.

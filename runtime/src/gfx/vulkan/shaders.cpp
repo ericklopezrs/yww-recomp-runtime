@@ -7,6 +7,7 @@
 #include "exact_state_memo.h"
 #include "render_prof.h"
 #include "shader_timing.h"
+#include "async_shaders.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
@@ -683,6 +684,90 @@ DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResource
     return plan;
 }
 
+struct SpirvJob : Job {
+    std::string source, error;
+    bool vertex = false;
+    uint64_t key = 0;  // disk cache key of the source
+    std::vector<uint32_t> words;
+    double ms = 0;
+    void run() override {
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            words = compile_glsl(source, vertex, &error);
+        } catch (const std::exception& e) {
+            words.clear();
+            error = e.what();
+        }
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    }
+};
+
+namespace {
+std::vector<Shader*> pendingShaders;
+uint64_t frameNow = 0;  // of the last translate or collect, for the disk cache's quiet period
+
+// Pipelines need only the module and its resource mapping: shaders whose SPIR-V and mapping
+// are identical (their GLSL can still differ, e.g. in comments) share pipelines; their
+// draw-time metadata (uniform remapping, samplers) stays their own.
+void finish_module(Shader& shader) {
+    shader.pipelineId = shader.key;
+    if (!shader.spirv.empty()) {
+        uint64_t module = hash_bytes(shader.spirv.data(), shader.spirv.size() * 4, shader.vertex ? 0x77 : 0x88);
+        module = hash_bytes(&shader.mapping, sizeof shader.mapping, module);
+        bool shared = false;
+        for (auto [it, end] = shadersByModule.equal_range(module); it != end; ++it)
+            if (it->second->spirv == shader.spirv &&
+                !std::memcmp(&it->second->mapping, &shader.mapping, sizeof shader.mapping)) {
+                shader.pipelineId = it->second->pipelineId;
+                ++stats.moduleAliases;
+                shared = true;
+                break;
+            }
+        if (!shared) shadersByModule.emplace(module, &shader);
+    }
+    if (!shader.error.empty())
+        fprintf(stderr, "[vulkan] shader %016llx: %s\n", (unsigned long long)shader.key, shader.error.c_str());
+}
+
+// A fresh compile: take its words, store them in the disk cache, share the module.
+void finish_spirv(Shader& shader, const SpirvJob& job, uint64_t frame) {
+    shader.spirv = job.words;
+    shader.error = job.error;
+    ++stats.spirvCompiles;
+    stats.spirvCompileNs += uint64_t(job.ms * 1e6);
+    const uint64_t spirvKey = job.key;
+    const bool vertex = job.vertex;
+    if(shader.glsl.size()<=maxSourceBytes &&
+       cache_spirv_valid(shader.spirv)) {
+        auto cached=diskShaders.find(spirvKey);
+        size_t oldBytes=cached==diskShaders.end() ? 0 : cached->second.record_bytes();
+        size_t newBytes=20+shader.glsl.size()+shader.spirv.size()*4;
+        auto fits = [&] {
+            return newBytes<=maxCacheBytes-(diskBytes-oldBytes) &&
+                   (oldBytes || diskShaders.size()<maxCacheEntries);
+        };
+        // A full cache otherwise recompiles every new shader on every launch.
+        // Prefer entries this run actually uses. Examine each old key at most once.
+        while(!fits() && !evictionCandidates.empty()) {
+            auto key=evictionCandidates.back();
+            evictionCandidates.pop_back();
+            auto victim=diskShaders.find(key);
+            if(key==spirvKey || victim==diskShaders.end() || victim->second.used) continue;
+            diskBytes-=victim->second.record_bytes();
+            diskShaders.erase(victim);
+        }
+        if(fits()) {
+            diskShaders.insert_or_assign(spirvKey,DiskShader{std::make_shared<const DiskBlob>(DiskBlob{shader.glsl,shader.spirv}),vertex,false,true});
+            diskBytes=diskBytes-oldBytes+newBytes;
+            ++diskRevision;
+            diskDirty=!diskPath.empty();
+            diskChangedFrame=frame;
+        }
+    }
+    finish_module(shader);
+}
+}  // namespace
+
 LatteFetchShader* get_fetch_shader(const uint32_t* regs, uint64_t* keyOut, uint64_t frame) {
     ++stats.fetchLookups;
     if (keyOut) *keyOut = 0;
@@ -726,6 +811,7 @@ LatteFetchShader* get_fetch_shader(const uint32_t* regs, uint64_t* keyOut, uint6
 Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, uint64_t fsKey,
                   uint64_t frame, uint64_t stateGeneration) {
     ++stats.lookups;
+    if (frame != ~uint64_t{0}) frameNow = frame;
     auto& last = lastShaders[vertex ? 0 : 1];
     uint32_t primitive = regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F;
     bool cacheLast = frame != ~uint64_t{0} && stateGeneration != ~uint64_t{0};
@@ -842,61 +928,55 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
         shader->spirv=cached->second.blob->words;
         if(cached->second.fromDisk) ++stats.diskHits;
         else ++stats.spirvReuseHits;
+        finish_module(*shader);
+    } else if (async::enabled()) {
+        spirvSource = "queued";
+        shader->pipelineId = shader->key;  // until the module is known
+        auto job = std::make_shared<SpirvJob>();
+        job->source = shader->glsl;
+        job->vertex = vertex;
+        job->key = spirvKey;
+        shader->pending = job;
+        pendingShaders.push_back(shader);
+        async::submit(std::move(job));
     } else {
-        auto compileStart=std::chrono::steady_clock::now();
         spirvSource = "compiled";
-        shader->spirv = compile_glsl(shader->glsl, vertex, &shader->error);
-        ++stats.spirvCompiles;
-        stats.spirvCompileNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now()-compileStart).count();
-        if(shader->glsl.size()<=maxSourceBytes &&
-           cache_spirv_valid(shader->spirv)) {
-            size_t oldBytes=cached==diskShaders.end() ? 0 : cached->second.record_bytes();
-            size_t newBytes=20+shader->glsl.size()+shader->spirv.size()*4;
-            auto fits = [&] {
-                return newBytes<=maxCacheBytes-(diskBytes-oldBytes) &&
-                       (oldBytes || diskShaders.size()<maxCacheEntries);
-            };
-            // A full cache otherwise recompiles every new shader on every launch.
-            // Prefer entries this run actually uses. Examine each old key at most once.
-            while(!fits() && !evictionCandidates.empty()) {
-                auto key=evictionCandidates.back();
-                evictionCandidates.pop_back();
-                auto victim=diskShaders.find(key);
-                if(key==spirvKey || victim==diskShaders.end() || victim->second.used) continue;
-                diskBytes-=victim->second.record_bytes();
-                diskShaders.erase(victim);
-            }
-            if(fits()) {
-                diskShaders.insert_or_assign(spirvKey,DiskShader{std::make_shared<const DiskBlob>(DiskBlob{shader->glsl,shader->spirv}),vertex,false,true});
-                diskBytes=diskBytes-oldBytes+newBytes;
-                ++diskRevision;
-                diskDirty=!diskPath.empty();
-                diskChangedFrame=frame;
-            }
-        }
+        SpirvJob job;
+        job.source = shader->glsl;
+        job.vertex = vertex;
+        job.key = spirvKey;
+        job.run();
+        finish_spirv(*shader, job, frame);
     }
     stime::translation(frame, vertex, address, key, timingStart, glslDone, stime::now(), spirvSource);
-    // Pipelines need only the module and its resource mapping: shaders whose SPIR-V and mapping
-    // are identical (their GLSL can still differ, e.g. in comments) share pipelines; their
-    // draw-time metadata (uniform remapping, samplers) stays their own.
-    shader->pipelineId = shader->key;
-    if (!shader->spirv.empty()) {
-        uint64_t module = hash_bytes(shader->spirv.data(), shader->spirv.size() * 4, vertex ? 0x77 : 0x88);
-        module = hash_bytes(&shader->mapping, sizeof shader->mapping, module);
-        bool shared = false;
-        for (auto [it, end] = shadersByModule.equal_range(module); it != end; ++it)
-            if (it->second->spirv == shader->spirv &&
-                !std::memcmp(&it->second->mapping, &shader->mapping, sizeof shader->mapping)) {
-                shader->pipelineId = it->second->pipelineId;
-                ++stats.moduleAliases;
-                shared = true;
-                break;
-            }
-        if (!shared) shadersByModule.emplace(module, shader);
-    }
-    if (!shader->error.empty()) fprintf(stderr, "[vulkan] shader %08X: %s\n", address, shader->error.c_str());
     return shader;
+}
+
+bool poll_spirv(Shader& shader) {
+    if (!shader.pending) return true;
+    if (!shader.pending->done()) return false;
+    const auto job = std::move(shader.pending);
+    shader.pending.reset();
+    ++async::counters.spirv;
+    async::counters.spirvMs += job->ms;
+    finish_spirv(shader, *job, frameNow);
+    std::erase(pendingShaders, &shader);
+    return true;
+}
+
+void wait_spirv(Shader& shader) {
+    if (!shader.pending) return;
+    async::wait(*shader.pending);
+    poll_spirv(shader);
+}
+
+void collect_spirv(uint64_t frame) {
+    frameNow = frame;
+    for (size_t i = 0; i < pendingShaders.size();) {
+        const size_t before = pendingShaders.size();
+        poll_spirv(*pendingShaders[i]);
+        if (pendingShaders.size() == before) ++i;
+    }
 }
 
 namespace {
@@ -1072,6 +1152,7 @@ void reset_shader_memoization() {
 }
 
 void clear_shader_cache() {
+    pendingShaders.clear();
     for (auto& [key, shader] : shaders) free_decompiler(shader->dec);
     shaders.clear();
     variants.clear();

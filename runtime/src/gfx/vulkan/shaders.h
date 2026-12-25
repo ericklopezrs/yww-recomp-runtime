@@ -1,12 +1,14 @@
 #pragma once
 #include <cstdint>
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 
 struct LatteFetchShader;
 namespace gfxvk::vk {
+struct SpirvJob;  // a GLSL -> SPIR-V compile handed to a worker (shaders.cpp)
 struct DescriptorRankPlan {
     static constexpr uint8_t unused = 255;
     std::array<uint8_t, 16> blocks;
@@ -32,6 +34,7 @@ struct Shader {
     std::string glsl;
     std::string translatedGlsl;  // verify mode only: the translation a graphics pack replaced
     std::string error;
+    std::shared_ptr<SpirvJob> pending;  // set while spirv is being compiled (WWHD_VK_ASYNC_SHADERS)
     bool ready() const { return dec && !spirv.empty() && error.empty(); }
 };
 void select_renderer();
@@ -40,6 +43,13 @@ void select_renderer();
 LatteFetchShader* get_fetch_shader(const uint32_t* regs, uint64_t* keyOut, uint64_t frame = ~uint64_t{0});
 Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetchShader, uint64_t fsKey,
     uint64_t frame = ~uint64_t{0}, uint64_t stateGeneration = ~uint64_t{0});
+// With WWHD_VK_ASYNC_SHADERS, translate() may return a shader whose SPIR-V is still being compiled.
+// poll_spirv takes the result if there is one and returns false while there is none; wait_spirv
+// blocks until there is. collect_spirv takes every finished result (the disk cache needs them even
+// when the draw that asked never comes back). Render thread only.
+bool poll_spirv(Shader& shader);
+void wait_spirv(Shader& shader);
+void collect_spirv(uint64_t frame);
 // Generation must advance for every shader-relevant register write (every register the key
 // reads must be covered by gx2's shader_irrelevant()/vulkan_shader_key_mask()). Primitive
 // mode is checked separately because draw submission writes it directly.

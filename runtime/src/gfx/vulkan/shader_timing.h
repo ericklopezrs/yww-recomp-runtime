@@ -70,6 +70,13 @@ struct PipelineTimer {
     }
 };
 
+// A pipeline a worker built (WWHD_VK_ASYNC_SHADERS): not render-thread time, so outside the sums.
+inline void worker_pipeline(uint64_t frame, uint64_t vs, uint64_t ps, double createMs, double cpuMs) {
+    if (!enabled()) return;
+    LOG("[shader-timing] frame %llu worker pipeline vs %016llx ps %016llx: create %.2f ms (cpu %.2f)",
+        (unsigned long long)frame, (unsigned long long)vs, (unsigned long long)ps, createMs, cpuMs);
+}
+
 inline void end_frame(uint64_t frame) {
     if (!enabled() || frame % 120 || (!totals.translations && !totals.pipelines)) return;
     LOG("[shader-timing] sum to frame %llu: %u translations, glsl %.1f ms, spirv %.1f ms (%u compiled, "

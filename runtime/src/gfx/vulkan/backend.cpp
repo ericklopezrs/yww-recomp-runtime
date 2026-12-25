@@ -5,6 +5,7 @@
 #define VK_USE_PLATFORM_METAL_EXT  // VK_EXT_metal_surface: AppKit views' CAMetalLayers
 #endif
 #include "shader_timing.h"
+#include "async_shaders.h"
 #include "backend.h"
 #include "buffer_cache.h"
 #include "render_prof.h"
@@ -1466,6 +1467,11 @@ void swap() {
   report_gpu_timestamps();
   perf_hint::frame_done();
   checkpoint_pipeline_cache();
+  if (async::enabled()) {
+    vk::collect_spirv(R.frame);
+    collect_pipelines();
+    async::end_frame(R.frame);
+  }
   vk::checkpoint_shader_cache(R.frame);
   stime::end_frame(R.frame);
   latch_res_scale();
@@ -2026,6 +2032,16 @@ static void init_device(std::vector<const char *> extensions,
   R.enabledFeatures = enabled;
   VkPhysicalDeviceVulkan13Features f13{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+  // WWHD_VK_ASYNC_SHADERS asks the driver whether a pipeline needs compiling (Vulkan 1.3 devices)
+  if (async::enabled() && !R.dynamicRenderingKHR && deviceApi >= VK_API_VERSION_1_3) {
+    VkPhysicalDeviceVulkan13Features available13{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    query.pNext = &available13;
+    vkGetPhysicalDeviceFeatures2(R.physicalDevice, &query);
+    f13.pipelineCreationCacheControl = available13.pipelineCreationCacheControl;
+    R.pipelineCacheControl = available13.pipelineCreationCacheControl;
+  }
   VkPhysicalDeviceDynamicRenderingFeaturesKHR fdr{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
   f13.dynamicRendering = fdr.dynamicRendering = VK_TRUE;
@@ -2228,6 +2244,10 @@ void save_renderer_caches() {
   release_stream_out_buffer();
   wait_idle();  // destroys the deferred buffer
   destroy_gpu_timestamp_queries();
+  // workers stop first: queued jobs are dropped, running ones end and are saved with the rest
+  async::shutdown();
+  vk::collect_spirv(R.frame);
+  collect_pipelines();
   vk::save_shader_cache();
   save_pipeline_cache();
 }

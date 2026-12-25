@@ -35,6 +35,8 @@ struct Surface {
  mutable std::shared_ptr<CachedGuestLayout> guestLayout;
  float scale=1,sx=1,sy=1;
  float ax=1,ay=1; // aspect-ratio factors of screen-shaped targets (surfaces.cpp)
+ // WWHD_VK_ASYNC_SHADERS: last frame a draw targeted it, and how many frames in a row (draw.cpp)
+ uint64_t drawFrame=0; uint32_t drawStreak=0;
 };
 struct SurfaceDesc { uint32_t addr=0,mipAddr=0,width=0,height=0,slices=1,pitch=0,mips=1,format=0,dim=1,tileMode=0,swizzle=0; bool isDepth=false; };
 struct Screen {
@@ -66,6 +68,7 @@ struct GpuScopeToken { uint64_t generation=0; uint32_t index=UINT32_MAX; };
 struct Renderer {
  VkInstance instance=VK_NULL_HANDLE; VkPhysicalDevice physicalDevice=VK_NULL_HANDLE; VkDevice device=VK_NULL_HANDLE;
  VkPhysicalDeviceFeatures enabledFeatures{};
+ bool pipelineCacheControl=false; // VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED usable
  bool dynamicRenderingKHR=false; // VK_KHR_dynamic_rendering (device older than Vulkan 1.3)
  bool portabilitySubset=false,imageViewSwizzle=true,imageViewReinterpretation=true;
  bool imageView2DOn3DImage=true; // 2D views of volume slices (render targets); core Vulkan 1.1, optional in the portability subset
@@ -154,6 +157,7 @@ void save_pipeline_cache();
 // readbacks and renderer tools; final presentation also waits synchronously.
 void flush_async();
 void reset_pipeline_lookup_cache();
+void collect_pipelines();  // takes the pipelines the workers finished (WWHD_VK_ASYNC_SHADERS)
 void release_stream_out_buffer();  // defers the kept stream-out capture buffer for destruction
 uint64_t draw_batch_submissions();
 void vk_check(VkResult result,const char* operation);

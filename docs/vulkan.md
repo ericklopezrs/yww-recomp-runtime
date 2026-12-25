@@ -141,6 +141,13 @@ macOS menu; other Metal-specific menus remain unported. The SDL host captures th
 only for the mouse gyro source (`docs/gyro.md`). MoltenVK devices without sampler LOD bias use zero bias,
 matching the existing Metal backend; native Vulkan devices retain the bias. Shader warmup/cache behavior differs from Metal.
 
+`WWHD_VK_ASYNC_SHADERS=1` (off by default) compiles new SPIR-V and pipelines on worker threads and
+skips the draws that are not ready, so things can appear a few frames late. Draws of a stream-out
+pass, and draws into a target that is linear or has not been drawn in each of the last 30 frames,
+wait as without the option. Pipelines the cache already has are built at once on devices with
+`pipelineCreationCacheControl`. `[async-shaders]` log lines count the skipped draws.
+`WWHD_SHADER_TIMING=1` logs the time of each new translation and pipeline.
+
 Vulkan keeps a persistent device pipeline cache under the host configuration
 directory's `shadercache` folder. `WWHD_VK_PIPELINE_CACHE=/path/cache.bin` selects
 an isolated cache file; `WWHD_VK_PIPELINE_CACHE=0` disables persistence. Setting

@@ -1,5 +1,6 @@
 // Vulkan draw submission. Guest state conventions follow Cemu (MPL-2.0).
 #include "shader_timing.h"
+#include "async_shaders.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
@@ -454,7 +455,77 @@ BindingTrimMetadata binding_trim_metadata(const uint32_t* r, vk::Shader* vs, con
      11) & 0xFFFF;
   return trim;
 }
+// One vkCreateGraphicsPipelines call with everything it reads. pipeline() fills it on the render
+// thread; run() is there or on a worker (WWHD_VK_ASYNC_SHADERS). The object never moves, so the create
+// infos point into it. The shaders do not change once their SPIR-V is in.
+struct PipelineJob : Job {
+  VkDevice device{};
+  VkPipelineCache cache{};
+  const vk::Shader *vs = nullptr, *ps = nullptr;
+  VkPipelineLayout layout{};
+  VkShaderModule modules[2]{};
+  VkPipelineShaderStageCreateInfo stages[2]{};
+  uint32_t stageCount = 0;
+  std::vector<VkVertexInputBindingDescription> bindings;
+  std::vector<VkVertexInputAttributeDescription> attributes;
+  VkPipelineVertexInputStateCreateInfo vi{};
+  VkPipelineInputAssemblyStateCreateInfo ia{};
+  VkPipelineViewportStateCreateInfo vp{};
+  VkPipelineRasterizationStateCreateInfo rs{};
+  VkPipelineMultisampleStateCreateInfo ms{};
+  VkPipelineDepthStencilStateCreateInfo ds{};
+  std::array<VkPipelineColorBlendAttachmentState, 8> cb{};
+  VkPipelineColorBlendStateCreateInfo bs{};
+  std::array<VkDynamicState, 4> dyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                    VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+                                    VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+  VkPipelineDynamicStateCreateInfo dy{};
+  std::array<VkFormat, 8> formats{};
+  VkPipelineRenderingCreateInfo rc{};
+  VkPipeline pipeline{};
+  VkResult result = VK_ERROR_UNKNOWN;
+  double createMs = 0, createCpuMs = 0;
+
+  VkResult create(VkPipelineCreateFlags flags) {
+    VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    ci.pNext = &rc;
+    ci.flags = flags;
+    ci.stageCount = stageCount;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vi;
+    ci.pInputAssemblyState = &ia;
+    ci.pViewportState = &vp;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pDepthStencilState = &ds;
+    ci.pColorBlendState = &bs;
+    ci.pDynamicState = &dy;
+    ci.layout = layout;
+    const uint64_t wall = rprof::now_ns(), cpu = rprof::thread_cpu_ns();
+    const VkResult r = vkCreateGraphicsPipelines(device, cache, 1, &ci, nullptr, &pipeline);
+    createMs += double(rprof::now_ns() - wall) / 1e6;
+    createCpuMs += double(rprof::thread_cpu_ns() - cpu) / 1e6;
+    return r;
+  }
+  void destroy_modules() {
+    for (auto& m : modules)
+      if (m) {
+        vkDestroyShaderModule(device, m, nullptr);
+        m = VK_NULL_HANDLE;
+      }
+  }
+  // Builds it only if that needs no compile (the pipeline cache has it). False: not built.
+  bool probe() {
+    result = create(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+    if (result == VK_PIPELINE_COMPILE_REQUIRED) return false;
+    if (result == VK_SUCCESS) destroy_modules();
+    else run();
+    return true;
+  }
+  void run() override;
+};
 struct Pipeline {
+  std::shared_ptr<PipelineJob> job;  // set while a worker builds it
   VkPipeline pipeline{};
   VkPipelineLayout layout{};
   VkDescriptorSetLayout sets[2]{};
@@ -581,9 +652,129 @@ bool pipeline_lookaside_enabled() {
   }();
   return enabled;
 }
+void PipelineJob::run() try {
+  result = create(0);
+  if (result == VK_ERROR_UNKNOWN && ps) {
+    // WORKAROUND (PR #30, see TODO.md): patches the GLSL text after the driver
+    // refused the pipeline. The proper fix is to link the pixel shader's inputs
+    // to the vertex shader's outputs in the shader translation, so inputs
+    // without an output read as zero up front on every driver.
+    // Pixel shader inputs that this vertex shader does not write (the Latte
+    // translation declares every input of the pixel shader): read as zero.
+    std::string glsl = ps->glsl;
+    size_t replaced = 0;
+    for (size_t at = 0; (at = glsl.find("layout(location = ", at)) != std::string::npos;) {
+      size_t end = glsl.find(';', at);
+      size_t name = glsl.find("in vec4 passParameterSem", at);
+      if (end == std::string::npos || name == std::string::npos || name > end) { at++; continue; }
+      std::string var = glsl.substr(name + 8, end - name - 8);
+      if (vs->glsl.find("out vec4 " + var + ";") == std::string::npos) {
+        std::string zero = "const vec4 " + var + " = vec4(0.0)";
+        glsl.replace(at, end - at, zero);
+        at += zero.size();
+        replaced++;
+      } else {
+        at = end;
+      }
+    }
+    std::string error;
+    auto spirv = replaced ? vk::compile_glsl(glsl, false, &error) : std::vector<uint32_t>{};
+    VkShaderModule zeroed = VK_NULL_HANDLE;
+    if (!spirv.empty()) {
+      VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+      mc.codeSize = spirv.size() * 4;
+      mc.pCode = spirv.data();
+      if (vkCreateShaderModule(device, &mc, nullptr, &zeroed) == VK_SUCCESS) {
+        stages[1].module = zeroed;
+        result = create(0);
+        vkDestroyShaderModule(device, zeroed, nullptr);
+      }
+    }
+    LOG("[vulkan] graphics pipeline vs %016llX ps %016llX: VK_ERROR_UNKNOWN; %zu pixel shader inputs without a vertex output read as zero: %s",
+        (unsigned long long)vs->key, (unsigned long long)ps->key, replaced,
+        result == VK_SUCCESS ? "built" : error.empty() ? "still fails" : error.c_str());
+  }
+  destroy_modules();
+  if (result != VK_SUCCESS && result != VK_ERROR_OUT_OF_HOST_MEMORY &&
+      result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_DEVICE_LOST) {
+    // A driver that cannot build one pipeline (Adreno: VK_ERROR_UNKNOWN on the
+    // boat ride after the sword and shield) used to end the game. The pipeline
+    // stays empty, its draws are skipped, and the two shaders go to captures/
+    // (GLSL and SPIR-V) to look at.
+    pipeline = VK_NULL_HANDLE;
+    LOG("[vulkan] graphics pipeline failed (Vulkan result %d): vs %016llX ps %016llX; its draws are skipped",
+        int(result), (unsigned long long)vs->key, (unsigned long long)(ps ? ps->key : 0));
+    std::error_code captureDirError;  // this path must not throw: it replaces a crash
+    std::filesystem::create_directories("captures", captureDirError);
+    for (const auto *shader : {vs, ps}) {
+      if (!shader) continue;
+      char name[96];
+      snprintf(name, sizeof name, "captures/pipeline-failed-%s-%016llX",
+               shader->vertex ? "vs" : "ps", (unsigned long long)shader->key);
+      if (FILE *f = fopen((std::string(name) + ".glsl").c_str(), "wb")) {
+        fwrite(shader->glsl.data(), 1, shader->glsl.size(), f);
+        fclose(f);
+      }
+      if (FILE *f = fopen((std::string(name) + ".spv").c_str(), "wb")) {
+        fwrite(shader->spirv.data(), 4, shader->spirv.size(), f);
+        fclose(f);
+      }
+    }
+  }
+} catch (const std::exception& error) {
+  // only the retry and the failure capture can throw; the result of the last attempt stands
+  LOG("[vulkan] graphics pipeline build: %s", error.what());
+}
+// Render thread: put a finished job's result in the pipeline and account for it.
+void take_result(Pipeline& p, const PipelineJob& job) {
+  p.pipeline = job.result == VK_SUCCESS ? job.pipeline : VK_NULL_HANDLE;
+  R.pipelineCreateNs += uint64_t(job.createMs * 1e6);
+  ++R.pipelineCreates;
+  if (job.result == VK_SUCCESS) {
+    R.pipelineCacheDirty = true;
+    R.pipelineCacheChangedFrame = R.frame;
+  }
+}
+std::vector<Pipeline*> pendingPipelines;  // nodes of `pipelines`: stable addresses
+void collect(Pipeline& p) {
+  const auto job = std::move(p.job);
+  p.job.reset();
+  take_result(p, *job);
+  ++async::counters.pipelines;
+  async::counters.pipelineMs += job->createMs;
+  stime::worker_pipeline(R.frame, job->vs->key, job->ps ? job->ps->key : 0, job->createMs, job->createCpuMs);
+  std::erase(pendingPipelines, &p);
+}
+// A pipeline a worker may still be building: taken if done, waited for unless the draw may be skipped.
+Pipeline& settle(Pipeline& p, bool mayDefer) {
+  if (!p.job) return p;
+  if (!p.job->done()) {
+    if (mayDefer) return p;
+    async::wait(*p.job);
+  }
+  collect(p);
+  return p;
+}
+// WWHD_VK_ASYNC_SHADERS: a draw may be skipped only if all it writes is redrawn every frame, so that
+// the next frames repair it. A target drawn once (a texture baked at load) or for under 30 frames in a
+// row is waited for, and so is a linear one (the CPU reads it back).
+bool redrawn_every_frame(const std::array<Surface*, 8>& colors, Surface* depth) {
+  bool all = true;
+  auto note = [&](Surface* s) {
+    if (!s) return;
+    if (s->drawFrame != R.frame) {
+      s->drawStreak = R.frame - s->drawFrame <= 2 ? s->drawStreak + 1 : 1;
+      s->drawFrame = R.frame;
+    }
+    all = all && s->drawStreak >= 30 && s->tileMode > 1;
+  };
+  for (auto* color : colors) note(color);
+  note(depth);
+  return all;
+}
 Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
                    LatteFetchShader *fs, VkPrimitiveTopology topology,
-                   const std::array<Surface *, 8> &colors, Surface *depth) {
+                   const std::array<Surface *, 8> &colors, Surface *depth, bool mayDefer) {
   if(preparation_stats_enabled())++R.cpuPreparation.pipelineLookups;
   const PipelineKey key = pipeline_key(r, vs, ps, fs, topology, colors, depth);
   std::array<VkFormat, 8> formats{};
@@ -600,14 +791,14 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   }
   if (lastPipelineLookup.value && lastPipelineLookup.key == key) {
     if(preparation_stats_enabled())++R.cpuPreparation.pipelineLastHits;
-    return *lastPipelineLookup.value;
+    return settle(*lastPipelineLookup.value, mayDefer);
   }
   const bool useLookaside = pipeline_lookaside_enabled();
   if (useLookaside)
     if (auto* value = pipelineLookaside.find(key, R.device)) {
       if(preparation_stats_enabled())++R.cpuPreparation.pipelineLookasideHits;
       lastPipelineLookup = {key, R.device, value};
-      return *value;
+      return settle(*value, mayDefer);
     }
   auto remember = [&](Pipeline& value) -> Pipeline& {
     lastPipelineLookup = {key, R.device, &value};
@@ -616,9 +807,12 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   };
   if(preparation_stats_enabled())++R.cpuPreparation.pipelineMapLookups;
   if (auto it = pipelines.find(key); it != pipelines.end())
-    return remember(it->second);
+    return remember(settle(it->second, mayDefer));
   stime::PipelineTimer timing{R.frame, vs->key, ps ? ps->key : 0};
   Pipeline p;
+  const auto job = std::make_shared<PipelineJob>();
+  PipelineJob& J = *job;
+  J.formats = formats;
   vk::Shader *shaders[] = {vs, ps};
   uint32_t uniformBindings = 0;
   for (auto *shader : shaders) {
@@ -664,8 +858,8 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   lc.pSetLayouts = p.sets;
   vk_check(vkCreatePipelineLayout(R.device, &lc, nullptr, &p.layout),
            "pipeline layout");
-  VkShaderModule modules[2]{};
-  VkPipelineShaderStageCreateInfo stages[2]{};
+  auto& modules = J.modules;
+  auto& stages = J.stages;
   const stime::Stamp modulesStart = stime::now();
   for (int i = 0; i < stageCount; i++) {
     VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -680,8 +874,8 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     stages[i].pName = "main";
   }
   timing.modules = stime::wall_ms(modulesStart, stime::now());
-  std::vector<VkVertexInputBindingDescription> bindings;
-  std::vector<VkVertexInputAttributeDescription> attributes;
+  auto& bindings = J.bindings;
+  auto& attributes = J.attributes;
   p.trimFetch = fs;
   p.trimVertex = vs;
   p.bindingTrims.reserve(fs->bufferGroups.size());
@@ -731,25 +925,25 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     trim.stride = stride;
     p.bindingTrims.push_back(trim);
   }
-  VkPipelineVertexInputStateCreateInfo vi{
-      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  auto& vi = J.vi;
+  vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
   vi.vertexBindingDescriptionCount = bindings.size();
   vi.pVertexBindingDescriptions = bindings.data();
   vi.vertexAttributeDescriptionCount = attributes.size();
   vi.pVertexAttributeDescriptions = attributes.data();
-  VkPipelineInputAssemblyStateCreateInfo ia{
-      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+  auto& ia = J.ia;
+  ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
   ia.topology = topology;
   // Strip restart is native on Metal and required by MoltenVK portability.
   ia.primitiveRestartEnable = topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
                               topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-  VkPipelineViewportStateCreateInfo vp{
-      VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+  auto& vp = J.vp;
+  vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
   vp.viewportCount = vp.scissorCount = 1;
   LATTE_PA_SU_SC_MODE_CNTL pm;
   std::memcpy(&pm, r + REGADDR::PA_SU_SC_MODE_CNTL, 4);
-  VkPipelineRasterizationStateCreateInfo rs{
-      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+  auto& rs = J.rs;
+  rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
   rs.polygonMode = VK_POLYGON_MODE_FILL;
   rs.rasterizerDiscardEnable = ps == nullptr;
   LATTE_PA_CL_CLIP_CNTL pipelineClip;
@@ -774,13 +968,13 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     if (rs.depthBiasClamp != 0 && !R.enabledFeatures.depthBiasClamp)
       throw std::runtime_error("device lacks depth bias clamp requested by guest");
   }
-  VkPipelineMultisampleStateCreateInfo ms{
-      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+  auto& ms = J.ms;
+  ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
   ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
   LATTE_DB_DEPTH_CONTROL dc;
   std::memcpy(&dc, r + REGADDR::DB_DEPTH_CONTROL, 4);
-  VkPipelineDepthStencilStateCreateInfo ds{
-      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  auto& ds = J.ds;
+  ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
   ds.depthTestEnable = depth && dc.get_Z_ENABLE();
   ds.depthWriteEnable = depth && dc.get_Z_WRITE_ENABLE();
   ds.depthCompareOp = VkCompareOp(dc.get_Z_FUNC());
@@ -801,7 +995,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
                (r[REGADDR::DB_STENCILREFMASK_BF] >> 8) & 255,
                (r[REGADDR::DB_STENCILREFMASK_BF] >> 16) & 255,
                r[REGADDR::DB_STENCILREFMASK_BF] & 255};
-  std::array<VkPipelineColorBlendAttachmentState, 8> cb{};
+  auto& cb = J.cb;
   for (uint32_t i = 0; i < ncolor; i++) {
     auto &b = cb[i];
     b.colorWriteMask = (r[REGADDR::CB_TARGET_MASK] >> (4 * i)) & 15;
@@ -827,8 +1021,8 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
             ? blendop(static_cast<uint32_t>(raw.get_ALPHA_COMB_FCN()))
             : b.colorBlendOp;
   }
-  VkPipelineColorBlendStateCreateInfo bs{
-      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+  auto& bs = J.bs;
+  bs = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
   bs.attachmentCount = ncolor;
   bs.pAttachments = cb.data();
   uint32_t rop = ps ? ((r[REGADDR::CB_COLOR_CONTROL] >> 16) & 255) : 0xCC;
@@ -912,116 +1106,44 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
        ds.front.writeMask != ds.back.writeMask ||
        ds.front.reference != ds.back.reference))
     throw std::runtime_error("separate stencil state unsupported by device");
-  VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-                          VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-                          VK_DYNAMIC_STATE_STENCIL_REFERENCE};
-  VkPipelineDynamicStateCreateInfo dy{
-      VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-  dy.dynamicStateCount = std::size(dyn);
-  dy.pDynamicStates = dyn;
-  VkPipelineRenderingCreateInfo rc{
-      VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+  auto& dy = J.dy;
+  dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+  dy.dynamicStateCount = J.dyn.size();
+  dy.pDynamicStates = J.dyn.data();
+  auto& rc = J.rc;
+  rc = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
   rc.colorAttachmentCount = ncolor;
-  rc.pColorAttachmentFormats = formats.data();
+  rc.pColorAttachmentFormats = J.formats.data();
   rc.depthAttachmentFormat = df;
   rc.stencilAttachmentFormat =
       depth && depth->fmt.stencil ? df : VK_FORMAT_UNDEFINED;
-  VkGraphicsPipelineCreateInfo ci{
-      VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-  ci.pNext = &rc;
-  ci.stageCount = stageCount;
-  ci.pStages = stages;
-  ci.pVertexInputState = &vi;
-  ci.pInputAssemblyState = &ia;
-  ci.pViewportState = &vp;
-  ci.pRasterizationState = &rs;
-  ci.pMultisampleState = &ms;
-  ci.pDepthStencilState = &ds;
-  ci.pColorBlendState = &bs;
-  ci.pDynamicState = &dy;
-  ci.layout = p.layout;
-  const auto pipelineStarted = std::chrono::steady_clock::now();
-  const stime::Stamp createStart = stime::now();
-  auto result = vkCreateGraphicsPipelines(R.device, R.pipelineCache, 1, &ci,
-                                          nullptr, &p.pipeline);
-  R.pipelineCreateNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now()-pipelineStarted).count();
-  ++R.pipelineCreates;
-  if (result == VK_ERROR_UNKNOWN && ps) {
-    // WORKAROUND (PR #30, see TODO.md): patches the GLSL text after the driver
-    // refused the pipeline. The proper fix is to link the pixel shader's inputs
-    // to the vertex shader's outputs in the shader translation, so inputs
-    // without an output read as zero up front on every driver.
-    // Pixel shader inputs that this vertex shader does not write (the Latte
-    // translation declares every input of the pixel shader): read as zero.
-    std::string glsl = ps->glsl;
-    size_t replaced = 0;
-    for (size_t at = 0; (at = glsl.find("layout(location = ", at)) != std::string::npos;) {
-      size_t end = glsl.find(';', at);
-      size_t name = glsl.find("in vec4 passParameterSem", at);
-      if (end == std::string::npos || name == std::string::npos || name > end) { at++; continue; }
-      std::string var = glsl.substr(name + 8, end - name - 8);
-      if (vs->glsl.find("out vec4 " + var + ";") == std::string::npos) {
-        std::string zero = "const vec4 " + var + " = vec4(0.0)";
-        glsl.replace(at, end - at, zero);
-        at += zero.size();
-        replaced++;
-      } else {
-        at = end;
-      }
-    }
-    std::string error;
-    auto spirv = replaced ? vk::compile_glsl(glsl, false, &error) : std::vector<uint32_t>{};
-    VkShaderModule zeroed = VK_NULL_HANDLE;
-    if (!spirv.empty()) {
-      VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-      mc.codeSize = spirv.size() * 4;
-      mc.pCode = spirv.data();
-      if (vkCreateShaderModule(R.device, &mc, nullptr, &zeroed) == VK_SUCCESS) {
-        stages[1].module = zeroed;
-        result = vkCreateGraphicsPipelines(R.device, R.pipelineCache, 1, &ci, nullptr, &p.pipeline);
-        vkDestroyShaderModule(R.device, zeroed, nullptr);
-      }
-    }
-    LOG("[vulkan] graphics pipeline vs %016llX ps %016llX: VK_ERROR_UNKNOWN; %zu pixel shader inputs without a vertex output read as zero: %s",
-        (unsigned long long)vs->key, (unsigned long long)ps->key, replaced,
-        result == VK_SUCCESS ? "built" : error.empty() ? "still fails" : error.c_str());
+  J.device = R.device;
+  J.cache = R.pipelineCache;
+  J.vs = vs;
+  J.ps = ps;
+  J.layout = p.layout;
+  J.stageCount = stageCount;
+  bool deferred = false;
+  if (!mayDefer)
+    J.run();
+  else if (R.pipelineCacheControl && J.probe())
+    ++async::counters.probeHits;
+  else
+    deferred = true;
+  if (deferred) {
+    p.job = job;
+    async::submit(job);
+    Pipeline& stored = pipelines.emplace(key, p).first->second;
+    pendingPipelines.push_back(&stored);
+    return remember(stored);
   }
-  // includes the retry above
-  const stime::Stamp createDone = stime::now();
-  timing.create = stime::wall_ms(createStart, createDone);
-  timing.createCpu = stime::cpu_ms(createStart, createDone);
-  for (auto m : modules)
-    vkDestroyShaderModule(R.device, m, nullptr);
-  if (result != VK_SUCCESS && result != VK_ERROR_OUT_OF_HOST_MEMORY &&
-      result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_DEVICE_LOST) {
-    // A driver that cannot build one pipeline (Adreno: VK_ERROR_UNKNOWN on the
-    // boat ride after the sword and shield) used to end the game. The pipeline
-    // stays empty, its draws are skipped, and the two shaders go to captures/
-    // (GLSL and SPIR-V) to look at.
-    p.pipeline = VK_NULL_HANDLE;
-    LOG("[vulkan] graphics pipeline failed (Vulkan result %d): vs %016llX ps %016llX; its draws are skipped",
-        int(result), (unsigned long long)vs->key, (unsigned long long)(ps ? ps->key : 0));
-    std::error_code captureDirError;  // this path must not throw: it replaces a crash
-    std::filesystem::create_directories("captures", captureDirError);
-    for (auto *shader : shaders) {
-      char name[96];
-      snprintf(name, sizeof name, "captures/pipeline-failed-%s-%016llX",
-               shader->vertex ? "vs" : "ps", (unsigned long long)shader->key);
-      if (FILE *f = fopen((std::string(name) + ".glsl").c_str(), "wb")) {
-        fwrite(shader->glsl.data(), 1, shader->glsl.size(), f);
-        fclose(f);
-      }
-      if (FILE *f = fopen((std::string(name) + ".spv").c_str(), "wb")) {
-        fwrite(shader->spirv.data(), 4, shader->spirv.size(), f);
-        fclose(f);
-      }
-    }
-    return remember(pipelines.emplace(key, p).first->second);
-  }
-  vk_check(result, "graphics pipeline");
-  R.pipelineCacheDirty = true;
-  R.pipelineCacheChangedFrame = R.frame;
+  timing.create = J.createMs;
+  timing.createCpu = J.createCpuMs;
+  // out of memory or a lost device: fatal, as before
+  if (J.result == VK_ERROR_OUT_OF_HOST_MEMORY || J.result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+      J.result == VK_ERROR_DEVICE_LOST)
+    vk_check(J.result, "graphics pipeline");
+  take_result(p, J);
   return remember(pipelines.emplace(key, p).first->second);
 }
 struct SamplerMemo {
@@ -1878,6 +2000,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   auto* fs = vk::get_fetch_shader(r, &fsKey, R.frame);
   if (!fs) return "missing-fetch";
   auto* vs = vk::translate(r, true, fs, fsKey, R.frame);
+  if (vs) vk::wait_spirv(*vs);
   if (!vs || !vs->ready()) return "shader-unavailable";
   if (vs->mapping.tfStorageBindingPoint < 0) return "no-exports";
 
@@ -1913,7 +2036,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   }
 
   std::array<Surface*, 8> colors{};
-  auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr);
+  auto& p = pipeline(r, vs, nullptr, fs, primitive_topology(prim), colors, nullptr, false);
   if (!p.pipeline) return "pipeline";
   end_encoder();
   rprof::OriginScope origin(rprof::kOrStreamOut);
@@ -2060,6 +2183,12 @@ void release_stream_out_buffer() {
   if (streamOutSpare.buffer) defer_buffer(std::exchange(streamOutSpare, {}));
 }
 
+void collect_pipelines() {
+  for (size_t i = 0; i < pendingPipelines.size();) {
+    if (pendingPipelines[i]->job->done()) collect(*pendingPipelines[i]);
+    else ++i;
+  }
+}
 void reset_pipeline_lookup_cache() {
   streamOutSpare = {};  // a new device: a handle from an earlier one must not be reused
   lastPipelineLookup = {}; pipelineLookaside = {}; samplerMemo = {}; drawBatchState = {};
@@ -2141,7 +2270,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   if (vs && vs->mapping.tfStorageBindingPoint >= 0) return skipped("stream-out-unavailable");
   auto *ps = vk::translate(r, false, fs, fsKey, R.frame, g_shader_state_gen);
   rprof::mark(rprof::kShader);
-  if (!ps || !ps->ready()) {
+  if (!ps || (!ps->ready() && !ps->pending)) {
     if (trace) {
       LOG("[vk] frame=%llu draw=%llu unavailable-ps vs=%s ps=%s", frame, drawId,
           vs ? (vs->ready() ? "ready" : vs->error.c_str()) : "unbound",
@@ -2158,7 +2287,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     }
     return skipped("pixel-shader-unavailable");
   }
-  if (!vs || !vs->ready() || !ps->ready())
+  if (!vs || (!vs->ready() && !vs->pending) || (!ps->ready() && !ps->pending))
     throw std::runtime_error("Vulkan shader translation failed: " +
                              (vs && !vs->ready() ? vs->error
                                                  : ps->error));
@@ -2358,10 +2487,31 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   for (const auto* color : colors) intersect(color);
   intersect(depth);
   rprof::mark(rprof::kTargets);
-  auto &p = pipeline(r, vs, ps, fs, topology, colors, depth);
+  // Skipping is only for WWHD_VK_ASYNC_SHADERS; a draw of a stream-out pass always waits.
+  const bool mayDefer = async::enabled() && redrawn_every_frame(colors, depth) && !gx2::stream_out_active();
+  if (vs->pending || ps->pending) {
+    if (mayDefer) {
+      const bool vertexDone = vk::poll_spirv(*vs), pixelDone = vk::poll_spirv(*ps);
+      if (!vertexDone || !pixelDone) {
+        ++async::counters.skippedSpirv;
+        return skipped("shader-pending");
+      }
+    } else {
+      vk::wait_spirv(*vs);
+      vk::wait_spirv(*ps);
+    }
+    if (!ps->ready()) return skipped("pixel-shader-unavailable");
+    if (!vs->ready()) throw std::runtime_error("Vulkan shader translation failed: " + vs->error);
+  }
+  auto &p = pipeline(r, vs, ps, fs, topology, colors, depth, mayDefer);
   rprof::mark(rprof::kPipeline);
-  if (!p.pipeline)
+  if (!p.pipeline) {
+    if (p.job) {
+      ++async::counters.skippedPipeline;
+      return skipped("pipeline-pending");
+    }
     return skipped("no-pipeline");  // the driver could not build it (logged once in pipeline())
+  }
   if(feedback_stats_enabled()) report_feedback_stats();
   if(vertex_window_stats_enabled()) report_vertex_window_stats();
   FeedbackStatsProbe feedbackProbe;

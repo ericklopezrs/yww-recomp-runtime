@@ -1043,12 +1043,15 @@ void upload_surface(Surface* s) {
             packed=std::move(data);
             VkBufferImageCopy copy{};copy.imageSubresource={s->aspect,level,0,layers};copy.imageExtent={w,h,threeD?slices:1};copies.push_back(copy);
         }
-        Buffer staging=create_buffer(packed.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if(!staging.mapped){defer_buffer(staging);throw std::runtime_error("Vulkan texture staging allocation is not mapped");}
+        // Staged in the upload arena: a buffer per level cost a vkAllocateMemory and vkFreeMemory each,
+        // milliseconds per frame while a level loads. 16 is a multiple of every texel block size used here.
+        // command_buffer() first: it activates the submission that owns the arena slice.
+        const VkCommandBuffer cmd=command_buffer();
+        rprof::UploadKind kind(rprof::kUpTexture);
+        UploadSlice staging=allocate_upload(packed.size(),16);
         memcpy(staging.mapped,packed.data(),packed.size());
-        rprof::add_upload(rprof::kUpTexture,packed.size());
-        vkCmdCopyBufferToImage(command_buffer(),staging.buffer,s->image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
-        defer_buffer(staging);
+        for(auto& copy:copies)copy.bufferOffset+=staging.offset;
+        vkCmdCopyBufferToImage(cmd,staging.buffer,s->image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
     }
     transition_image(s,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     s->contentHash=hash;s->writeSeq=next_write_seq();s->dirty=false;++g_stat_uploads;

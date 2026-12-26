@@ -36,9 +36,17 @@ struct Shader {
     std::string translatedGlsl;  // verify mode only: the translation a graphics pack replaced
     std::string error;
     std::shared_ptr<SpirvJob> pending;  // set while spirv is being compiled (WWHD_VK_ASYNC_SHADERS)
+    // generic fetch: hashes of the fetch layouts that resolved to this vertex shader; without generic
+    // fetch each would have been a vertex shader of its own
+    std::vector<uint64_t> fetchLayouts;
     bool ready() const { return dec && !spirv.empty() && error.empty(); }
 };
 void select_renderer();
+// WWHD_VK_GENERIC_FETCH=1 (off by default): vertex shaders decode their attributes at run time
+// (LatteDecompilerGenericFetch.h). The draw backend allows it once it knows the device can bind the
+// extra vertex buffer it needs.
+void allow_generic_fetch(bool allowed);
+bool generic_fetch_enabled();
 // Pass the renderer frame to revalidate program bytes once per frame. Omitting
 // it keeps immediate revalidation for standalone callers and shader tools.
 LatteFetchShader* get_fetch_shader(const uint32_t* regs, uint64_t* keyOut, uint64_t frame = ~uint64_t{0});

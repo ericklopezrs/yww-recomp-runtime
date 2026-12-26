@@ -156,6 +156,16 @@ wait as without the option; the render thread finds those one at a time, so they
 `WWHD_VK_ASYNC_KEEP_SKINNED=0` change these. Pipelines the cache already has are built at once on devices with
 `pipelineCreationCacheControl`. `[async-shaders]` log lines count the skipped draws.
 `WWHD_SHADER_TIMING=1` logs the time of each new translation and pipeline.
+It also logs, every 120 frames, the GPU time per frame (submission intervals, not busy time) and how
+many vertex shaders were translated, how many were distinct and how many pipelines reused one.
+
+`WWHD_VK_GENERIC_FETCH=1` (off by default) makes vertex shaders decode their attributes at run time
+from a push constant word each, so that fetch shaders that differ only in vertex formats, selectors or
+in which attributes they provide share one vertex shader, which the driver compiles once. Each of
+those compiles is somewhat slower than a specialized one, and every vertex pays for a loop and a
+switch. A vertex format the decoder does not cover is translated as usual, as is everything when a
+graphic pack replaces shaders. It needs more than 16 vertex input bindings. `generic_fetch_test`
+(ctest `generic_fetch`) compares both decoders on the GPU.
 
 Vulkan keeps a persistent device pipeline cache under the host configuration
 directory's `shadercache` folder. `WWHD_VK_PIPELINE_CACHE=/path/cache.bin` selects

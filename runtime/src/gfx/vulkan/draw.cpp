@@ -14,6 +14,7 @@
 #include "shaders.h"
 #include "settings.h"
 #include "vertex_formats.h"
+#include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerGenericFetch.h"
 #include "uniform_snapshot.h"
 #include "index_conversion.h"
 #include "vertex_history.h"
@@ -436,7 +437,8 @@ BindingTrimMetadata binding_trim_metadata(const uint32_t* r, vk::Shader* vs, con
   BindingTrimMetadata trim;
   for (int j = 0; j < g.attribCount; ++j) {
     const auto &a = g.attrib[j];
-    if (vs->mapping.attributeMapping[a.semanticId] < 0)
+    // with generic fetch an input the program does not read is not declared, but its range is kept
+    if (vs->mapping.attributeMapping[a.semanticId] < 0 && !(vs->mapping.genericFetch && a.semanticId != 0xFF))
       continue;
     const uint32_t bytes = vertex_format_bytes(vk::vertex_format(a.format));
     if (!bytes || (trim.rate && *trim.rate != a.fetchType) ||
@@ -533,7 +535,15 @@ struct Pipeline {
   const LatteFetchShader* trimFetch = nullptr;
   const vk::Shader* trimVertex = nullptr;
   std::vector<BindingTrimMetadata> bindingTrims;
+  // generic fetch: push constant words of the vertex shader, and whether it declares inputs that the
+  // fetch shader does not provide (read from a buffer of zeros)
+  uint32_t fetchWords = 0;
+  bool fetchDummy = false;
 };
+// The last binding of the device: the game's vertex buffers are 0..15
+uint32_t generic_fetch_dummy_binding() {
+  return std::min(R.properties.limits.maxVertexInputBindings, 32u) - 1;
+}
 // Pipeline key: the two shader identities plus exactly the fixed-function state pipeline() bakes
 // in, normalized so that state the pipeline ignores (blend factors of attachments that do not
 // blend, stencil words with the stencil test off, depth bias words with the bias off, write masks
@@ -745,6 +755,27 @@ void collect(Pipeline& p) {
   stime::worker_pipeline(R.frame, job->vs->key, job->ps ? job->ps->key : 0, job->createMs, job->createCpuMs);
   std::erase(pendingPipelines, &p);
 }
+// Generic fetch, after binding the pipeline: how to decode each input under this fetch shader, and
+// the zero buffer for the inputs it does not provide.
+void bind_generic_fetch(VkCommandBuffer cmd, const Pipeline& p, const vk::Shader* vs,
+                        const LatteFetchShader& fs) {
+  if (!p.fetchWords) return;
+  std::array<uint32_t, ww_fetch::kMaxSlots> words;
+  for (uint32_t i = 0; i < p.fetchWords; ++i)
+    words[i] = ww_fetch::word(fs, vs->mapping.genericFetchSemantic[i]);
+  vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, p.fetchWords * 4, words.data());
+  if (!p.fetchDummy) return;
+  static Buffer zeros;
+  static VkDevice device = VK_NULL_HANDLE;
+  if (device != R.device) {
+    zeros = create_buffer(16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    std::memset(zeros.mapped, 0, 16);
+    device = R.device;
+  }
+  const VkDeviceSize offset = 0;
+  vkCmdBindVertexBuffers(cmd, generic_fetch_dummy_binding(), 1, &zeros.buffer, &offset);
+}
 // A pipeline a worker may still be building: taken if done, waited for unless the draw may be skipped.
 Pipeline& settle(Pipeline& p, bool mayDefer) {
   if (!p.job) return p;
@@ -870,7 +901,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   if(preparation_stats_enabled())++R.cpuPreparation.pipelineMapLookups;
   if (auto it = pipelines.find(key); it != pipelines.end())
     return remember(settle(it->second, mayDefer));
-  stime::PipelineTimer timing{R.frame, vs->key, ps ? ps->key : 0};
+  stime::PipelineTimer timing{R.frame, vs->key, ps ? ps->key : 0, vs->pipelineId};
   Pipeline p;
   const auto job = std::make_shared<PipelineJob>();
   PipelineJob& J = *job;
@@ -918,6 +949,11 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   VkPipelineLayoutCreateInfo lc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   lc.setLayoutCount = stageCount;
   lc.pSetLayouts = p.sets;
+  const VkPushConstantRange fetchRange{VK_SHADER_STAGE_VERTEX_BIT, 0, vs->mapping.genericFetchCount * 4u};
+  if (fetchRange.size) {
+    lc.pushConstantRangeCount = 1;
+    lc.pPushConstantRanges = &fetchRange;
+  }
   vk_check(vkCreatePipelineLayout(R.device, &lc, nullptr, &p.layout),
            "pipeline layout");
   auto& modules = J.modules;
@@ -948,13 +984,14 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     for (int j = 0; j < g.attribCount; j++) {
       auto &a = g.attrib[j];
       int loc = vs->mapping.attributeMapping[a.semanticId];
-      if (loc < 0)
+      if (loc < 0 && !(vs->mapping.genericFetch && a.semanticId != 0xFF))
         continue;
       auto fmt = vk::vertex_format(a.format);
       if (fmt == VK_FORMAT_UNDEFINED)
         throw std::runtime_error("unsupported vertex format");
-      attributes.push_back(
-          {uint32_t(loc), g.attributeBufferIndex, fmt, a.offset});
+      if (loc >= 0)
+        attributes.push_back(
+            {uint32_t(loc), g.attributeBufferIndex, fmt, a.offset});
       // Mirror the conservative prefix rules using the actual pipeline format.
       if (trim.supported) {
         const uint32_t width = vertex_format_bytes(fmt);
@@ -987,6 +1024,9 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     trim.stride = stride;
     p.bindingTrims.push_back(trim);
   }
+  p.fetchWords = vs->mapping.genericFetchCount;
+  p.fetchDummy = vk::add_generic_fetch_dummies(vs->mapping, generic_fetch_dummy_binding(),
+                                               attributes, bindings);
   auto& vi = J.vi;
   vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
   vi.vertexBindingDescriptionCount = bindings.size();
@@ -2120,6 +2160,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
   if (!stage.set) return "unbound-sampled-image";
   const auto cmd = command_buffer();
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
+  bind_generic_fetch(cmd, p, vs, *fs);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 1, &stage.set,
                           stage.dynamicOffsetCount, stage.dynamicOffsets.data());
   for (const auto& group : fs->bufferGroups) {
@@ -2736,6 +2777,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
     state.pipeline = p.pipeline;
   }
+  bind_generic_fetch(cmd, p, vs, *fs);
   VkDescriptorSet sets[] = {vres.set, pres.set};
   std::array<uint32_t, 34> dynamicOffsets{};
   std::copy_n(vres.dynamicOffsets.begin(), vres.dynamicOffsetCount, dynamicOffsets.begin());

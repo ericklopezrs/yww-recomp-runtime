@@ -66,6 +66,11 @@ struct LatteDecompilerShaderResourceMapping
 	sint8 tfStorageBindingPoint{UNUSED_BINDING};
 	// attributes (vertex shader only)
 	sint8 attributeMapping[LATTE_NUM_MAX_ATTRIBUTE_LOCATIONS];
+	// WWHD generic fetch (LatteDecompilerGenericFetch.h): whether the shader uses it, and the semantic
+	// ids it imports, in push constant word order
+	uint8 genericFetch{0};
+	uint8 genericFetchCount{0};
+	uint8 genericFetchSemantic[32]{};
 	// Vulkan exclusive
 	sint8 setIndex{};
 	// Metal exclusive
@@ -263,6 +268,7 @@ struct LatteDecompilerOptions
 	bool strictMul{}; // if true, 0*anything=0 rule is emulated
 	// Vulkan-specific
 	bool useTFViaSSBO{ false };
+	bool genericFetch{ false }; // WWHD: vertex fetch decoded at run time (LatteDecompilerGenericFetch.h)
 	struct
 	{
 		bool hasRoundingModeRTEFloat32{ false };

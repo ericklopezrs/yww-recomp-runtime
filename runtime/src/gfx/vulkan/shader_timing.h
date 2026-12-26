@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 
 #include "render_prof.h"
 #include "runtime.h"
@@ -32,6 +33,11 @@ struct Totals {
     double glsl = 0, spirv = 0, modules = 0, create = 0, pipelineOther = 0;
 };
 inline Totals totals;  // since the last summary
+// Since the start: vertex shader variants translated, distinct shaders among them, compiles that
+// generic fetch avoided (a new fetch layout that resolved to an existing shader), pipelines, and
+// pipelines whose vertex SPIR-V an earlier pipeline already had.
+inline uint64_t vsVariants = 0, vsShaders = 0, vsAvoided = 0, allPipelines = 0, reusedVsPipelines = 0;
+inline std::unordered_set<uint64_t> vsModules;
 
 // spirvSource: "compiled", "cached" (disk cache or an identical GLSL earlier) or "shared" (the whole
 // translation equals an existing shader's, so there is nothing to compile)
@@ -53,6 +59,7 @@ inline void translation(uint64_t frame, bool vertex, uint32_t address, uint64_t 
 // Times one pipeline cache miss; logs when it goes out of scope (every return path).
 struct PipelineTimer {
     uint64_t frame, vs, ps;
+    uint64_t vsModule;  // equal for identical vertex SPIR-V
     Stamp start = now();
     double modules = 0, create = 0, createCpu = 0;
     ~PipelineTimer() {
@@ -63,10 +70,13 @@ struct PipelineTimer {
         totals.modules += modules;
         totals.create += create;
         totals.pipelineOther += total - modules - create;
+        const bool reused = !vsModules.insert(vsModule).second;
+        ++allPipelines;
+        reusedVsPipelines += reused;
         LOG("[shader-timing] frame %llu pipeline vs %016llx ps %016llx: total %.2f ms, modules %.2f, "
-            "create %.2f (cpu %.2f)",
+            "create %.2f (cpu %.2f), vs %s",
             (unsigned long long)frame, (unsigned long long)vs, (unsigned long long)ps, total, modules,
-            create, createCpu);
+            create, createCpu, reused ? "reused" : "new");
     }
 };
 
@@ -83,6 +93,10 @@ inline void end_frame(uint64_t frame) {
         "%u cached); %u pipelines, modules %.1f ms, create %.1f ms, rest %.1f ms",
         (unsigned long long)frame, totals.translations, totals.glsl, totals.spirv, totals.compiles,
         totals.cached, totals.pipelines, totals.modules, totals.create, totals.pipelineOther);
+    LOG("[shader-timing] since start to frame %llu: %llu vs variants, %llu distinct vs, %llu vs compiles "
+        "avoided by generic fetch; %llu pipelines, %llu with a vs already used",
+        (unsigned long long)frame, (unsigned long long)vsVariants, (unsigned long long)vsShaders,
+        (unsigned long long)vsAvoided, (unsigned long long)allPipelines, (unsigned long long)reusedVsPipelines);
     totals = {};
 }
 

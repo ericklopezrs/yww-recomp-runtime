@@ -11,6 +11,7 @@
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
+#include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerGenericFetch.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "gx2/gx2.h"
 #include "gx2/gx2_regs.h"
@@ -57,6 +58,7 @@ struct LastFetch {
 };
 LastFetch lastFetch;
 ShaderStats stats;
+bool genericFetchAllowed = false;
 ExactStateMemo<3 + GPU7_PS_MAX_INPUTS + 32 + 4> stateMemo;  // linkage words (gather_linkage)
 // Same full-byte word mixer used by the working Metal backend. memcpy keeps
 // unaligned microcode/state safe; the tail still includes every remaining byte.
@@ -71,6 +73,16 @@ uint64_t hash_bytes(const void* bytes, size_t size, uint64_t hash = 0x9E3779B97F
     }
     for (; i<size; ++i) hash=(hash^p[i])*0x100000001B3ull;
     return hash^(hash>>29);
+}
+// What a specialized translation takes from the fetch shader, for the inputs this program imports
+uint64_t fetch_layout(const Shader& shader, const LatteFetchShader& fetch) {
+    std::array<uint32_t, 2 * ww_fetch::kMaxSlots> words;
+    size_t count = 0;
+    for (uint32_t i = 0; i < shader.mapping.genericFetchCount; ++i) {
+        words[count++] = shader.mapping.genericFetchSemantic[i];
+        words[count++] = ww_fetch::word(fetch, shader.mapping.genericFetchSemantic[i]);
+    }
+    return hash_bytes(words.data(), count * sizeof(uint32_t));
 }
 // Disk entries retain exact GLSL to verify hash collisions and translator changes.
 // Bump this compile recipe whenever compilation options/defaults change.
@@ -502,6 +514,12 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
     if (vertex && !fetch) { shader.error = "vertex shader has no fetch program"; return false; }
     LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
     LatteDecompilerOptions options;
+    if (vertex && generic_fetch_enabled() && !mods::cemu::has_shaders()) {
+        options.genericFetch = ww_fetch::supported(*fetch);
+        static int fallbacks = 0;
+        if (!options.genericFetch && fallbacks++ < 32)
+            fprintf(stderr, "[generic-fetch] vertex shader %08X: unsupported vertex format, translated for its fetch shader\n", address);
+    }
     options.useTFViaSSBO = vertex && regs[mmVGT_STRMOUT_EN];
     options.strictMul = true;  // Cemu's default (accurate shader mul): MUL/MULADD give 0 for 0 * inf, as on the GPU
     uint64_t packBase=0;
@@ -615,6 +633,15 @@ void verify_key(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, uint
 }
 
 void select_renderer() { g_renderer = std::make_unique<VulkanRenderer>(); }
+
+void allow_generic_fetch(bool allowed) { genericFetchAllowed = allowed; }
+bool generic_fetch_enabled() {
+    static const bool requested = [] {
+        const char* e = std::getenv("WWHD_VK_GENERIC_FETCH");
+        return e && !std::strcmp(e, "1");
+    }();
+    return requested && genericFetchAllowed;
+}
 
 std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error) {
     static std::once_flag init;
@@ -902,9 +929,16 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     // Different keys can still translate to the same shader (e.g. a PS input table entry that the
     // program does not read). Such a shader is shared, and so are its pipelines (PR #46).
     const uint64_t output = output_hash(*shader);
+    const uint64_t layout = shader->mapping.genericFetch ? fetch_layout(*shader, *fetch) : 0;
+    if (vertex && stime::enabled()) ++stime::vsVariants;
     for (auto [it, end] = shadersByOutput.equal_range(output); it != end; ++it)
         if (same_output(*it->second, *shader)) {
             ++stats.variantAliases;
+            auto& layouts = it->second->fetchLayouts;
+            if (shader->mapping.genericFetch && std::find(layouts.begin(), layouts.end(), layout) == layouts.end()) {
+                layouts.push_back(layout);
+                ++stime::vsAvoided;
+            }
             free_decompiler(shader->dec);
             variants.emplace(key, it->second);
             const stime::Stamp done = stime::now();
@@ -912,6 +946,8 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
             return remember(it->second);
         }
     shader->key = key;
+    if (shader->mapping.genericFetch) shader->fetchLayouts.push_back(layout);
+    if (vertex && stime::enabled()) ++stime::vsShaders;
     shaders.emplace(key, std::move(owned));
     variants.emplace(key, shader);
     shadersByOutput.emplace(output, shader);

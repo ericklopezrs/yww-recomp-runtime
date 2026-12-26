@@ -479,7 +479,7 @@ static void init_gpu_timestamp_queries() {
   const char* requested = std::getenv("WWHD_VK_GPU_TIMESTAMPS");
   const char* passes = std::getenv("WWHD_VK_GPU_PASS_TIMESTAMPS");
   const bool passRequested = passes && !std::strcmp(passes, "1");
-  if ((!requested || std::strcmp(requested, "1")) && !passRequested) return;
+  if ((!requested || std::strcmp(requested, "1")) && !passRequested && !stime::enabled()) return;
   if (!timestamp_capable(R.gpuTimestampValidBits, R.properties.limits.timestampPeriod)) {
     LOG("[vulkan GPU timestamps] unsupported: valid bits %u, period %.9g ns",
         R.gpuTimestampValidBits, double(R.properties.limits.timestampPeriod));
@@ -585,6 +585,9 @@ static void report_gpu_timestamps() {
   if (!R.gpuTimestampsEnabled || R.frame - previousFrame < 120) return;
   const auto& stats = R.gpuTimestampStats;
   const double frames = double(R.frame - previousFrame);
+  if (stime::enabled())
+    LOG("[shader-timing] GPU to frame %llu: %.3f ms/frame (submission intervals, not busy time)",
+        (unsigned long long)R.frame, stats.intervalNs / 1e6 / frames);
   LOG("[vulkan GPU timestamps] submission interval sum %.3f ms/frame; max %.3f ms/submission; %llu submissions; %llu unavailable; %llu zero; NOT GPU busy time%s",
       stats.intervalNs / 1e6 / frames, stats.maxIntervalNs / 1e6,
       (unsigned long long)stats.submissions, (unsigned long long)stats.unavailable,
@@ -2114,6 +2117,8 @@ static void init_device(std::vector<const char *> extensions,
            "create descriptor pool");
   }
   init_gpu_timestamp_queries();
+  vk::allow_generic_fetch(R.properties.limits.maxVertexInputBindings > 16);
+  if (vk::generic_fetch_enabled()) LOG("[generic-fetch] on");
   activate_submission(0);
   for (Screen *s : {&R.tv, &R.drc})
     if (s->window) {

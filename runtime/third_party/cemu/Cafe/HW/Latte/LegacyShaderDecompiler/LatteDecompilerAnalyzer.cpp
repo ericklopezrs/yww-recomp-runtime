@@ -1023,6 +1023,27 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 			shaderContext->analyzer.gprUseMask[i / 8] |= (1 << (i % 8));
 		}
 	}
+	// WWHD generic fetch: the inputs come from the program's semantic table, not from the fetch shader
+	if (shader->shaderType == LatteConst::ShaderType::Vertex && shaderContext->options->genericFetch)
+	{
+		auto& mapping = shaderContext->output->resourceMappingVK;
+		mapping.genericFetch = 1;
+		mapping.genericFetchCount = 0;
+		shaderContext->analyzer.inputAttributSemanticMask.reset();
+		for (uint32 f = 0; f < 32; f++)
+		{
+			const uint32 semanticId = shaderContext->contextRegisters[mmSQ_VTX_SEMANTIC_0 + f];
+			if (semanticId >= 0xFF || shaderContext->analyzer.inputAttributSemanticMask[semanticId])
+				continue; // unused slot, or a later slot of the same semantic (the first one is imported)
+			const uint32 registerIndex = f + 1;
+			if (shaderContext->analyzer.usesRelativeGPRRead)
+				shaderContext->analyzer.gprUseMask[registerIndex / 8] |= (1 << (registerIndex % 8));
+			if ((shaderContext->analyzer.gprUseMask[registerIndex / 8] & (1 << (registerIndex % 8))) == 0)
+				continue;
+			shaderContext->analyzer.inputAttributSemanticMask[semanticId] = true;
+			mapping.genericFetchSemantic[mapping.genericFetchCount++] = (uint8)semanticId;
+		}
+	}
 	// check if shader accesses frag coord
 	if (shader->shaderType == LatteConst::ShaderType::Pixel)
 	{

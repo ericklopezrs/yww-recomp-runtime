@@ -3760,6 +3760,7 @@ void LatteDecompiler_emitGLSLHelperFunctions(LatteDecompilerShaderContext* shade
 }
 
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSLHeader.hpp"
+#include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerGenericFetch.h"
 
 void LatteDecompiler_emitAttributeImport(LatteDecompilerShaderContext* shaderContext, LatteParsedFetchShaderAttribute& attrib)
 {
@@ -3818,6 +3819,36 @@ void LatteDecompiler_emitAttributeImport(LatteDecompilerShaderContext* shaderCon
 	src->add(");" _CRLF);
 }
 
+// WWHD generic fetch: the imports of LatteDecompiler_emitAttributeImport() with the format and the
+// selectors taken from the push constant word of each attribute
+static void _emitGenericAttributeImports(LatteDecompilerShaderContext* shaderContext)
+{
+	auto src = shaderContext->shaderSource;
+	const auto& mapping = shaderContext->output->resourceMappingVK;
+	ww_fetch::emit_imports(shaderContext);
+	for (uint32 k = 0; k < mapping.genericFetchCount; k++)
+	{
+		uint32 slot = 0;
+		while (shaderContext->contextRegisters[mmSQ_VTX_SEMANTIC_0 + slot] != mapping.genericFetchSemantic[k])
+			slot++;
+		const uint32 registerIndex = slot + 1; // R0 is skipped
+		src->addFmt("if ((wwFetch[{}] & 255u) != 0u) ", k);
+		if (shaderContext->typeTracker.defaultDataType == LATTE_DECOMPILER_DTYPE_SIGNED_INT)
+			src->addFmt("{} = ivec4(", _getRegisterVarName(shaderContext, registerIndex));
+		else
+			src->addFmt("{} = vec4(", _getRegisterVarName(shaderContext, registerIndex));
+		for (sint32 f = 0; f < 4; f++)
+		{
+			if (f > 0)
+				src->add(", ");
+			_emitTypeConversionPrefix(shaderContext, LATTE_DECOMPILER_DTYPE_SIGNED_INT, shaderContext->typeTracker.defaultDataType);
+			src->addFmt("wwFetchSelect(wwDec[{}], (wwFetch[{}] >> {}u) & 15u)", k, k, 8 + 4 * f);
+			_emitTypeConversionSuffix(shaderContext, LATTE_DECOMPILER_DTYPE_SIGNED_INT, shaderContext->typeTracker.defaultDataType);
+		}
+		src->add(");" _CRLF);
+	}
+}
+
 void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext, LatteDecompilerShader* shader)
 {
 	StringBuf* src = new StringBuf(1024*1024*12); // reserve 12MB for generated source (we resize-to-fit at the end)
@@ -3826,6 +3857,8 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 	src->add("#version 430" _CRLF); // 430 is required for shader storage (Vulkan alternative TF path)
 	src->add("#extension GL_ARB_texture_gather : enable" _CRLF);
 	src->add("#extension GL_ARB_separate_shader_objects : enable" _CRLF);
+	if (shaderContext->options->genericFetch && shader->shaderType == LatteConst::ShaderType::Vertex)
+		src->add("#extension GL_EXT_control_flow_attributes : require" _CRLF);
 
 	if (shaderContext->analyzer.hasStreamoutWrite || shaderContext->options->usesGeometryShader )
 		src->add("#extension GL_ARB_enhanced_layouts : enable" _CRLF);
@@ -3840,6 +3873,8 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 	LatteDecompilerGLSL::emitHeader(shaderContext);
 	// helper functions
 	LatteDecompiler_emitGLSLHelperFunctions(shaderContext, src);
+	if (shader->shaderType == LatteConst::ShaderType::Vertex && shaderContext->options->genericFetch)
+		ww_fetch::emit_declarations(shaderContext);
 	// start of main
 	src->add("void main()" _CRLF);
 	src->add("{" _CRLF);
@@ -3977,6 +4012,10 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 		}
 
 		LatteFetchShader* parsedFetchShader = shaderContext->fetchShader;
+		if (shaderContext->options->genericFetch)
+			_emitGenericAttributeImports(shaderContext);
+		else
+		{
 		for(auto& bufferGroup : parsedFetchShader->bufferGroups)
 		{
 			for(sint32 i=0; i<bufferGroup.attribCount; i++)
@@ -3988,6 +4027,7 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 			// todo - figure out how the hardware actually handles this, currently we assume the input values are zero
 			for (sint32 i = 0; i < bufferGroup.attribCount; i++)
 				LatteDecompiler_emitAttributeImport(shaderContext, bufferGroup.attrib[i]);
+		}
 		}
 	}
 	else if (shader->shaderType == LatteConst::ShaderType::Pixel)

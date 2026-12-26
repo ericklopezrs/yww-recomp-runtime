@@ -755,10 +755,70 @@ Pipeline& settle(Pipeline& p, bool mayDefer) {
   collect(p);
   return p;
 }
-// WWHD_VK_ASYNC_SHADERS: a draw may be skipped only if all it writes is redrawn every frame, so that
-// the next frames repair it. A target drawn once (a texture baked at load) or for under 30 frames in a
-// row is waited for, and so is a linear one (the CPU reads it back).
-bool redrawn_every_frame(const std::array<Surface*, 8>& colors, Surface* depth) {
+// WWHD_VK_ASYNC_SHADERS. "Loading" is what the renderer can see of it: a frame with few draws (loading
+// or fade screen) in the last kAfterQuiet frames, or many new compiles in the last kJobWindow frames.
+// While loading, a frame with skipped draws is not presented (hold_async_frame), so nothing shows up
+// incomplete and the compiles of that frame run in parallel. Otherwise a draw waits a few ms at most.
+constexpr uint32_t kQuietDraws = 40, kAfterQuiet = 90, kJobWindow = 30, kMaxHeld = 30;
+struct AsyncFrame {
+  uint64_t lastQuiet = 0, waitLeftNs = 0;
+  std::array<uint64_t, kJobWindow> submittedAt{};  // async::submitted() at the end of recent frames
+  uint32_t draws = 0, held = 0;
+  uint64_t skippedBefore = 0;                      // skip counters at the start of this frame
+} asyncFrame;
+uint64_t env_number(const char* name, uint64_t fallback) {
+  const char* e = std::getenv(name);
+  return e && *e ? std::strtoull(e, nullptr, 10) : fallback;
+}
+uint64_t wait_budget_ns() {
+  static const uint64_t ns = env_number("WWHD_VK_ASYNC_WAIT_MS", 6) * 1000000;
+  return ns;
+}
+bool loading() {
+  static const uint64_t burst = env_number("WWHD_VK_ASYNC_LOAD_JOBS", 8);
+  const uint64_t oldest = asyncFrame.submittedAt[(R.frame + 1) % kJobWindow];
+  return R.frame - asyncFrame.lastQuiet <= kAfterQuiet || async::submitted() - oldest >= burst;
+}
+// One bounded wait per job, from a budget for the whole frame.
+bool short_wait(Job& job) {
+  if (job.done()) return true;
+  if (!asyncFrame.waitLeftNs || job.waitedShort) return false;
+  job.waitedShort = true;
+  const uint64_t start = rprof::now_ns();
+  const bool done = async::wait_for(job, asyncFrame.waitLeftNs);
+  asyncFrame.waitLeftNs -= std::min(asyncFrame.waitLeftNs, rprof::now_ns() - start);
+  if (done) ++async::counters.shortWaits;
+  return done;
+}
+// Guest ranges written by recent stream-out draws. A mesh drawn from one was skinned or deformed by the
+// GPU this frame: characters, the player's among them as far as the game skins it that way. No game
+// addresses or shader hashes are involved.
+struct StreamOutOutput { uint32_t end = 0; uint64_t frame = 0; };
+std::unordered_map<uint32_t, StreamOutOutput> streamOutOutputs;
+void note_stream_out_output(uint32_t address, uint32_t bytes) {
+  if (streamOutOutputs.size() >= 512)
+    std::erase_if(streamOutOutputs, [](const auto& o) { return R.frame - o.second.frame > 4; });
+  streamOutOutputs[address] = {address + bytes, R.frame};
+}
+bool reads_stream_out(const uint32_t* r, const LatteFetchShader* fs) {
+  static const bool keep = env_number("WWHD_VK_ASYNC_KEEP_SKINNED", 1) != 0;
+  if (!keep) return false;
+  for (const auto& group : fs->bufferGroups) {
+    const auto base = mmSQ_VTX_ATTRIBUTE_BLOCK_START + group.attributeBufferIndex * 7;
+    const uint64_t begin = r[base], end = begin + r[base + 1] + 1;
+    for (const auto& [address, output] : streamOutOutputs)
+      if (R.frame - output.frame <= 4 && begin < output.end && address < end) return true;
+  }
+  return false;
+}
+
+// A draw may be skipped only if all it writes is redrawn every frame, so that the next frames repair
+// it. A target drawn once (a texture baked at load) is waited for, and so is a linear one (the CPU
+// reads it back). In play "every frame" means the last 30. While loading, with the frame held back,
+// 2 frames are enough, and a target at least as large as the TV picture counts at once: a new scene's
+// first frame has most of its new shaders.
+bool redrawn_every_frame(const std::array<Surface*, 8>& colors, Surface* depth, bool load) {
+  const Surface* scan = R.tv.scan.get();
   bool all = true;
   auto note = [&](Surface* s) {
     if (!s) return;
@@ -766,7 +826,9 @@ bool redrawn_every_frame(const std::array<Surface*, 8>& colors, Surface* depth) 
       s->drawStreak = R.frame - s->drawFrame <= 2 ? s->drawStreak + 1 : 1;
       s->drawFrame = R.frame;
     }
-    all = all && s->drawStreak >= 30 && s->tileMode > 1;
+    const bool screen = load && scan && s->extent.width >= scan->extent.width &&
+                        s->extent.height >= scan->extent.height;
+    all = all && (s->drawStreak >= (load ? 2u : 30u) || screen) && s->tileMode > 1;
   };
   for (auto* color : colors) note(color);
   note(depth);
@@ -2097,6 +2159,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
     const bool changed = report && memcmp(guest, output + span.storageOffset, span.bytes) != 0;
     memcpy(guest, output + span.storageOffset, span.bytes);
     buffer_cache_guest_invalidate(5, span.guest, span.bytes);
+    if (async::enabled()) note_stream_out_output(span.guest, span.bytes);
     const_cast<uint32_t*>(regs)[mmVGT_STRMOUT_BUFFER_OFFSET_0 + slot * 4] += span.bytes;
     if (report) {
       if (reports < 16) ++reports;
@@ -2189,7 +2252,36 @@ void collect_pipelines() {
     else ++i;
   }
 }
+bool hold_async_frame() {
+  const uint64_t skipped = async::counters.skippedSpirv + async::counters.skippedPipeline;
+  // the counters restart every 120 frames (async::end_frame, after this)
+  const bool missing = skipped > asyncFrame.skippedBefore;
+  const bool hold = missing && loading() && asyncFrame.held < kMaxHeld;
+  if (hold) {
+    const uint64_t start = rprof::now_ns();
+    vk::wait_all_spirv();
+    while (!pendingPipelines.empty()) {
+      Pipeline& p = *pendingPipelines.back();
+      async::wait(*p.job);
+      collect(p);
+    }
+    ++asyncFrame.held;
+    ++async::counters.heldFrames;
+    async::counters.holdNs += rprof::now_ns() - start;
+  } else {
+    asyncFrame.held = 0;
+  }
+  if (asyncFrame.draws < kQuietDraws) asyncFrame.lastQuiet = R.frame;
+  asyncFrame.draws = 0;
+  asyncFrame.submittedAt[R.frame % kJobWindow] = async::submitted();
+  asyncFrame.waitLeftNs = wait_budget_ns();
+  // end_frame() runs next with R.frame already advanced
+  asyncFrame.skippedBefore = (R.frame + 1) % 120 ? skipped : 0;
+  return hold;
+}
 void reset_pipeline_lookup_cache() {
+  asyncFrame = {};
+  streamOutOutputs.clear();
   streamOutSpare = {};  // a new device: a handle from an earlier one must not be reused
   lastPipelineLookup = {}; pipelineLookaside = {}; samplerMemo = {}; drawBatchState = {};
   streamOutTargets = {};
@@ -2225,6 +2317,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   };
   if (!count || !instances || ((prim == 0x13 || prim == 0x14) && count < 4))
     return skipped("count");
+  ++asyncFrame.draws;
   bool streamOutWritten = false;
   if (gx2::stream_out_active()) {
     if (streamTrace) trace_stream_out_targets(r, frame, streamSequence, traceStreamInput);
@@ -2488,15 +2581,26 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   intersect(depth);
   rprof::mark(rprof::kTargets);
   // Skipping is only for WWHD_VK_ASYNC_SHADERS; a draw of a stream-out pass always waits.
-  const bool mayDefer = async::enabled() && redrawn_every_frame(colors, depth) && !gx2::stream_out_active();
+  const bool load = async::enabled() && loading();
+  bool mayDefer = async::enabled() && redrawn_every_frame(colors, depth, load) && !gx2::stream_out_active();
+  // in play, a draw about to be skipped waits after all if it is a skinned mesh
+  auto keep = [&] {
+    if (load || !reads_stream_out(r, fs)) return false;
+    ++async::counters.skinnedWaits;
+    mayDefer = false;
+    return true;
+  };
   if (vs->pending || ps->pending) {
     if (mayDefer) {
-      const bool vertexDone = vk::poll_spirv(*vs), pixelDone = vk::poll_spirv(*ps);
-      if (!vertexDone || !pixelDone) {
+      for (auto* shader : {vs, ps})
+        if (!vk::poll_spirv(*shader) && !load && short_wait(*vk::spirv_job(*shader)))
+          vk::poll_spirv(*shader);
+      if ((vs->pending || ps->pending) && !keep()) {
         ++async::counters.skippedSpirv;
         return skipped("shader-pending");
       }
-    } else {
+    }
+    if (!mayDefer) {
       vk::wait_spirv(*vs);
       vk::wait_spirv(*ps);
     }
@@ -2505,6 +2609,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   }
   auto &p = pipeline(r, vs, ps, fs, topology, colors, depth, mayDefer);
   rprof::mark(rprof::kPipeline);
+  if (p.job && !load && (short_wait(*p.job) || keep())) settle(p, mayDefer);
   if (!p.pipeline) {
     if (p.job) {
       ++async::counters.skippedPipeline;

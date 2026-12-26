@@ -1,6 +1,7 @@
 // WWHD_VK_ASYNC_SHADERS=1 (off by default): GLSL -> SPIR-V and pipeline compiles run on worker
-// threads, and a draw whose shaders are not ready is skipped. Draws that must not be lost (stream-out,
-// targets that are not redrawn every frame) wait instead: draw.cpp decides. Apart from Job::run(),
+// threads, and a draw whose shaders are not ready is skipped, or, while loading, its whole frame is not
+// presented until the workers are done. Draws that must not be lost (stream-out, targets that are not
+// redrawn every frame) wait instead: draw.cpp decides. Apart from Job::run(),
 // everything here is called from the render thread (or at shutdown, with rendering stopped).
 #pragma once
 #include <cstdint>
@@ -13,6 +14,8 @@ namespace gfxvk::async {
 bool enabled();
 void submit(std::shared_ptr<Job> job);
 void wait(Job& job);  // counted as a wait of the render thread
+bool wait_for(Job& job, uint64_t ns);  // bounded, never runs the job here; true if done
+uint64_t submitted();                  // jobs handed to the workers since the start
 
 struct Counters {
     uint64_t skippedSpirv = 0, skippedPipeline = 0;  // draws
@@ -20,6 +23,9 @@ struct Counters {
     uint64_t pipelines = 0, spirv = 0;               // finished jobs
     uint64_t waits = 0, waitNs = 0;                  // render thread waiting (or running the job)
     double pipelineMs = 0, spirvMs = 0;              // job time
+    uint64_t heldFrames = 0, holdNs = 0;             // loading: frames not presented, and the wait in them
+    uint64_t shortWaits = 0;                         // draws saved by the bounded wait
+    uint64_t skinnedWaits = 0;                       // draws waited for because they read stream-out output
 };
 extern Counters counters;  // since the last report
 

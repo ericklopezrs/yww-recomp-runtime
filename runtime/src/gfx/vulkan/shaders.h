@@ -7,6 +7,7 @@
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 
 struct LatteFetchShader;
+namespace gfxvk { struct Job; }
 namespace gfxvk::vk {
 struct SpirvJob;  // a GLSL -> SPIR-V compile handed to a worker (shaders.cpp)
 struct DescriptorRankPlan {
@@ -50,6 +51,8 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetchShad
 bool poll_spirv(Shader& shader);
 void wait_spirv(Shader& shader);
 void collect_spirv(uint64_t frame);
+Job* spirv_job(Shader& shader);  // the pending compile, or null
+void wait_all_spirv();  // every compile still pending
 // Generation must advance for every shader-relevant register write (every register the key
 // reads must be covered by gx2's shader_irrelevant()/vulkan_shader_key_mask()). Primitive
 // mode is checked separately because draw submission writes it directly.

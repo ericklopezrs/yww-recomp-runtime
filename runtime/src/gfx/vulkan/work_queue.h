@@ -5,6 +5,7 @@
 // on the calling thread, so waiting never costs more than doing the work directly, whatever is queued.
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -20,6 +21,7 @@ struct Job {
     bool done() const { return state.load(std::memory_order_acquire) == kDone; }
     enum State : int { kQueued, kRunning, kDone };
     std::atomic<int> state{kQueued};
+    bool waitedShort = false;  // the submitting thread's: it has had its bounded wait
 };
 
 class WorkQueue {
@@ -51,6 +53,20 @@ public:
             finished_.notify_all();
         } else
             finished_.wait(lock, [&] { return job.done(); });
+    }
+
+    // Waits up to `limit` for a worker to finish the job, moving it to the front of the queue if none
+    // has started it. Never runs it on this thread. True if done.
+    bool wait_for(Job& job, std::chrono::nanoseconds limit) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (auto it = queue_.begin(); it != queue_.end(); ++it)
+            if (it->get() == &job) {
+                auto urgent = std::move(*it);
+                queue_.erase(it);
+                queue_.push_front(std::move(urgent));
+                break;
+            }
+        return finished_.wait_for(lock, limit, [&] { return job.done(); });
     }
 
     // Drops the queued jobs and joins the workers once their current job ends. Returns the number

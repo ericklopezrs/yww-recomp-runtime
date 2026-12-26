@@ -142,9 +142,18 @@ only for the mouse gyro source (`docs/gyro.md`). MoltenVK devices without sample
 matching the existing Metal backend; native Vulkan devices retain the bias. Shader warmup/cache behavior differs from Metal.
 
 `WWHD_VK_ASYNC_SHADERS=1` (off by default) compiles new SPIR-V and pipelines on worker threads and
-skips the draws that are not ready, so things can appear a few frames late. Draws of a stream-out
-pass, and draws into a target that is linear or has not been drawn in each of the last 30 frames,
-wait as without the option. Pipelines the cache already has are built at once on devices with
+does not stall on them.
+
+- Loading (a frame with fewer than 40 draws in the last 90, or 8 or more new compiles in the last
+  30): a frame with draws that are not ready is not presented; the render thread waits for the
+  compiles, which run in parallel. At most 30 frames in a row.
+- In play: a draw waits for its shaders within a 6 ms budget per frame, then it is skipped, so it can
+  appear a few frames late. Meshes read from stream-out output (skinned characters) always wait.
+
+Draws of a stream-out pass, and draws into a linear target or one that is not redrawn every frame,
+wait as without the option; the render thread finds those one at a time, so they compile serially.
+`WWHD_VK_ASYNC_WAIT_MS`, `WWHD_VK_ASYNC_LOAD_JOBS`, `WWHD_VK_ASYNC_THREADS` and
+`WWHD_VK_ASYNC_KEEP_SKINNED=0` change these. Pipelines the cache already has are built at once on devices with
 `pipelineCreationCacheControl`. `[async-shaders]` log lines count the skipped draws.
 `WWHD_SHADER_TIMING=1` logs the time of each new translation and pipeline.
 

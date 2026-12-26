@@ -970,6 +970,13 @@ void wait_spirv(Shader& shader) {
     poll_spirv(shader);
 }
 
+Job* spirv_job(Shader& shader) { return shader.pending.get(); }
+
+void wait_all_spirv() {
+    // from the back: the workers take the queue from the front, this thread helps from the other end
+    while (!pendingShaders.empty()) wait_spirv(*pendingShaders.back());
+}
+
 void collect_spirv(uint64_t frame) {
     frameNow = frame;
     for (size_t i = 0; i < pendingShaders.size();) {

@@ -1419,9 +1419,12 @@ void swap() {
     sampled[0] = record_signature(0, *drcScan, R.drc.srgb.load());
     sampled[1] = sampled[0] && tvScan && record_signature(1, *tvScan, R.tv.srgb.load());
   }
-  present(R.tv);
-  if (plan.drc_window)
-    present(R.drc);
+  // a held frame leaves the previous picture on screen (draw.cpp)
+  if (!(async::enabled() && hold_async_frame())) {
+    present(R.tv);
+    if (plan.drc_window)
+      present(R.drc);
+  }
   // asynchronous presentation: queued like GX2Flush work, the ring's fences retire it (the automatic
   // overlay's signatures are read back right away, so those frames wait; present dumps and captures
   // read back through flush()). Both window hosts: the AppKit host presents to its CAMetalLayers

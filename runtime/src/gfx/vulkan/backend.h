@@ -158,6 +158,9 @@ void save_pipeline_cache();
 void flush_async();
 void reset_pipeline_lookup_cache();
 void collect_pipelines();  // takes the pipelines the workers finished (WWHD_VK_ASYNC_SHADERS)
+// WWHD_VK_ASYNC_SHADERS, once per swap. True: this frame is missing draws and the game is loading, so it
+// must not be presented; the compiles it asked for have been waited for.
+bool hold_async_frame();
 void release_stream_out_buffer();  // defers the kept stream-out capture buffer for destruction
 uint64_t draw_batch_submissions();
 void vk_check(VkResult result,const char* operation);

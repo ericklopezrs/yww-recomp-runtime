@@ -323,7 +323,10 @@ size_t load_content(const std::string& folder, Content& content) {
                 if (d.size() > 20 && !std::memcmp(d.data(), "GFAC", 4)) {
                     const char* magic = "GFCP";
                     const size_t at = std::search(d.begin(), d.end(), magic, magic + 4) - d.begin();
-                    if (at + 20 > d.size()) continue;
+                    if (at + 20 > d.size()) {  // stored uncompressed (shader/keito)
+                        scan(d, content);
+                        continue;
+                    }
                     const uint32_t size = le(&d[at + 12]), packed = le(&d[at + 16]);
                     scan(unpack(&d[at + 20], std::min<size_t>(packed, d.size() - at - 20), size), content);
                 } else {

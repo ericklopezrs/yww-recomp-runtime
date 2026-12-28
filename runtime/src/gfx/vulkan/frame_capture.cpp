@@ -22,7 +22,18 @@
 namespace gfxvk::framecap {
 namespace {
 
-constexpr uint32_t kSmallDraw = 64, kMaxImages = 900;
+constexpr uint32_t kSmallDraw = 64;
+
+// WWHD_VK_FRAME_CAPTURE_ALL=1: images, registers and vertex data after every draw, not only small ones
+// (gigabytes, and a long stall)
+bool every_draw() {
+    static const bool on = [] {
+        const char* value = std::getenv("WWHD_VK_FRAME_CAPTURE_ALL");
+        return value && value[0] == '1';
+    }();
+    return on;
+}
+uint32_t max_images() { return every_draw() ? 4000 : 900; }
 
 struct State {
     bool running = false;
@@ -83,7 +94,7 @@ std::string describe(const Surface* s) {
 }
 
 void write_image(const std::string& name, Surface* s) {
-    if (!s || !s->image || S.images >= kMaxImages) return;
+    if (!s || !s->image || S.images >= max_images()) return;
     const VkImageLayout before = s->layout;
     try {
         write_rgba_png(S.folder + "/" + name, s->extent.width, s->extent.height, read_surface_rgba(*s, false));
@@ -143,7 +154,7 @@ void before_draw(const uint32_t* r) {
     now[8] = r[mmDB_DEPTH_BASE];
     now[9] = r[Latte::REGADDR::CB_TARGET_MASK];
     write_pending();
-    if (S.lastSmall || now != S.targetRegs) write_targets();
+    if (every_draw() || S.lastSmall || now != S.targetRegs) write_targets();
     S.lastSmall = false;
 }
 
@@ -187,7 +198,7 @@ void draw(const Draw& d) {
     for (int i = 0; i < 8; ++i) S.targetRegs[i] = d.regs[mmCB_COLOR0_BASE + i];
     S.targetRegs[8] = d.regs[mmDB_DEPTH_BASE];
     S.targetRegs[9] = d.regs[Latte::REGADDR::CB_TARGET_MASK];
-    if (d.count > kSmallDraw) return;
+    if (!every_draw() && d.count > kSmallDraw) return;
     S.lastSmall = true;
     snprintf(name, sizeof name, "%04u-regs.bin", n);
     write_file(name, d.regs, gx2::kNumRegs * sizeof(uint32_t));
@@ -206,7 +217,7 @@ void draw(const Draw& d) {
                  unsigned(group.attrib[a].endianSwap));
         if (!address) continue;
         snprintf(name, sizeof name, "%04u-vb%u.bin", n, group.attributeBufferIndex);
-        write_file(name, mem::ptr(address), std::min<uint32_t>(size, 64u << 10));
+        write_file(name, mem::ptr(address), std::min<uint32_t>(size, every_draw() ? 4u << 20 : 64u << 10));
     }
     if (d.indexAddr) {
         snprintf(name, sizeof name, "%04u-index.bin", n);

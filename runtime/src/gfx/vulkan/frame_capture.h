@@ -2,6 +2,7 @@
 // the pass behind a picture error: log.txt (draws, copies, clears), the render targets after each
 // pass, the sampled textures, and for draws of few vertices their registers, vertex data, uniform
 // blocks and shaders. The output derives from the game: the folder must be outside any repository.
+// With WWHD_VK_FRAME_CAPTURE_ALL=1 it writes the targets and that data after every draw.
 // Render thread only; every function does nothing while no capture is running.
 #pragma once
 #include <array>

@@ -254,6 +254,12 @@ target_compile_options(shadertest PRIVATE "SHELL:-include ${CEMU_DIR}/cemu_shim.
 
 endif()
 
+# how much of a recorded run (WWHD_PIPELINE_RECORD) could be prepared from the game files
+add_executable(shader_coverage runtime/tools/shader_coverage.cpp runtime/src/gfx/vulkan/pipeline_record.cpp)
+target_include_directories(shader_coverage PRIVATE runtime/include runtime/src runtime/src/gx2)
+target_link_libraries(shader_coverage PRIVATE cemu_latte Threads::Threads)
+target_compile_options(shader_coverage PRIVATE "SHELL:-include ${CEMU_DIR}/cemu_shim.h")
+
 option(WWHD_SETUP_GUI "build the graphical installer (wwhd-setup)" OFF)
 if(WWHD_SETUP_GUI)
   include(cmake/SetupGui.cmake)

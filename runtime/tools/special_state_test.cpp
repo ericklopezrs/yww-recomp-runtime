@@ -3,8 +3,11 @@
 #include "gx2/gx2.h"
 #include "gx2/gx2_cmd.h"
 #include "gx2/gx2_regs.h"
+#include "gx2/rect_list.h"
 #include "runtime.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <map>
@@ -33,6 +36,27 @@ static void call(const char* name, uint32_t a, uint32_t b) {
     functions().at(name)(&c);
 }
 
+// how many of the two triangles of a primitive cover each sample of the unit square
+static void assert_covers_once(uint32_t prim, const std::array<std::array<int, 2>, 4>& v) {
+    using Tri = std::array<int, 3>;
+    const std::array<Tri, 2> tris = prim == 6 ? std::array<Tri, 2>{Tri{0, 1, 2}, Tri{2, 1, 3}}
+                                              : std::array<Tri, 2>{Tri{0, 1, 2}, Tri{0, 2, 3}};
+    // coordinates x1000; the offsets keep samples off every edge and diagonal
+    for (int y = 13; y < 1000; y += 50)
+        for (int x = 29; x < 1000; x += 50) {
+            int hits = 0;
+            for (const Tri& t : tris) {
+                int side[3];
+                for (int e = 0; e < 3; ++e) {
+                    const auto &a = v[t[e]], &b = v[t[(e + 1) % 3]];
+                    side[e] = (b[0] - a[0]) * 1000 * (y - a[1] * 1000) - (b[1] - a[1]) * 1000 * (x - a[0] * 1000) > 0;
+                }
+                hits += side[0] == side[1] && side[1] == side[2];
+            }
+            assert(hits == 1);
+        }
+}
+
 int main() {
     call("GX2SetSpecialState", 0, 1);
     const uint32_t vte = g_regs.at(REGADDR::PA_CL_VTE_CNTL), clip = g_regs.at(REGADDR::PA_CL_CLIP_CNTL);
@@ -42,7 +66,15 @@ int main() {
     assert(clip & (1u << 19));   // Z in [0, 1]
     assert(!(clip & (1u << 22)));  // the renderers skip draws with rasterization killed
 
+    // the game's fill rect in this state: GX2DrawEx(RECTS, 4) with the corners row by row
+    assert(gx2::four_vertex_rect_primitive(vte) == 6);
+    assert_covers_once(gx2::four_vertex_rect_primitive(vte), {{{0, 0}, {1, 0}, {0, 1}, {1, 1}}});
+
     call("GX2SetSpecialState", 0, 0);
+    // with the viewport transform, corners in quad order stay a quad
+    const uint32_t normal = g_regs.at(REGADDR::PA_CL_VTE_CNTL);
+    assert(gx2::four_vertex_rect_primitive(normal) == 0x13);
+    assert_covers_once(gx2::four_vertex_rect_primitive(normal), {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}});
     assert(g_regs.at(REGADDR::PA_CL_VTE_CNTL) == 0x43F);
     const uint32_t restored = g_regs.at(REGADDR::PA_CL_CLIP_CNTL);
     g_regs.clear();

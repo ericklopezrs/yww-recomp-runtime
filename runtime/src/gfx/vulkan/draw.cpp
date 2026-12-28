@@ -11,6 +11,7 @@
 #include "buffer_cache.h"
 #include "render_prof.h"
 #include "runtime.h"
+#include "gx2/rect_list.h"
 #include "gx2/gx2.h"
 #include "gx2/gx2_regs.h"
 #include "shaders.h"
@@ -2422,15 +2423,15 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     rasterRegs[mmVGT_STRMOUT_EN] = 0;
     r = rasterRegs.data();
   }
-  // rect lists: TP HD's own copy shaders (the GamePad minimap) pass four corners in quad order, drawn as a quad
-  // (as metal_draw.mm); a rect of three corners (the GPU makes the fourth) is skipped
+  // rect lists of four corners are drawn as two triangles (rect_list.h); a rect of three corners (the GPU makes
+  // the fourth) is skipped
   if (prim == 0x11) {
     if (count != 4) {
       static bool logged = false;
       if (!logged) logged = true, LOG("[vulkan] rect list of %u vertices: draws skipped", count);
       return skipped("rect-list");
     }
-    prim = 0x13;
+    prim = gx2::four_vertex_rect_primitive(r[REGADDR::PA_CL_VTE_CNTL]);
   }
   ((uint32_t *)r)[REGADDR::VGT_PRIMITIVE_TYPE] = prim;
   uint64_t fsKey = 0;

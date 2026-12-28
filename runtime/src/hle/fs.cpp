@@ -19,6 +19,9 @@
 #include "../runtime.h"
 #include "../write_watch.h"
 #include "../mods/content.h"
+#ifdef WWHD_HAS_VULKAN
+#include "../gfx/vulkan/pipeline_record.h"
+#endif
 
 // fs.cpp is linked into the content-mod test too, which has no thread layer:
 // give the trace a weak fallback (the runtime definition wins).
@@ -199,6 +202,9 @@ int32_t open_file(Cpu* c, const char* api, const std::string& gpath, const std::
         st32(out_handle, handle);
     }
     int32_t status = f ? FS_OK : FS_NOT_FOUND;
+#ifdef WWHD_HAS_VULKAN
+    if (f && mode.find_first_of("wa") == std::string::npos) gfxvk::precord::note_file(gpath);
+#endif
     if (trace_fs())
         LOG("[fs] %s thread=%08X lr=%08X block=%08X guest='%s' host='%s' mode='%s' handle=%08X result=%d errno=%d",
             api, threads::current_thread(), c->lr, arg(c, 1), gpath.c_str(), hp.c_str(), mode.c_str(), handle, status, error);

@@ -5,6 +5,12 @@
 //
 //   <folder>/shaders/{vs,ps}-<key>.rec  registers and GLSL of each translated shader
 //   <folder>/pipelines.txt              one line per pipeline created (appended; repeats are normal)
+//   <folder>/times.txt                  when each .gfa was opened and each pipeline first needed:
+//       s <unix seconds>                        a run starts; the times below count from it
+//       f <ms> <stalled ms> <guest path>        a .gfa opened
+//       n <ms> <stalled ms> <vs> <ps>           a draw asked for this pair of shaders for the first time
+//       p <ms> <stalled ms> <pipeline line>     a pipeline created
+//   <stalled ms> is how long the render thread had waited for compiles by then.
 #pragma once
 #include <array>
 #include <cstdint>
@@ -43,5 +49,8 @@ bool read_shader(const std::string& path, ShaderRecord& record);
 bool enabled();
 void write_shader(uint64_t key, const ShaderRecord& record);
 void write_pipeline(const PipelineRecord& record);
+void note_file(const std::string& guestPath);    // any thread; ignores what is not a .gfa
+void note_pair(uint64_t vs, uint64_t ps);        // the first time only
+void add_stall(uint64_t nanoseconds);            // any thread
 
 }  // namespace gfxvk::precord

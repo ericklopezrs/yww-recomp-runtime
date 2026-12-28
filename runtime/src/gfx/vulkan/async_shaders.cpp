@@ -1,3 +1,4 @@
+#include "pipeline_record.h"
 #include "async_shaders.h"
 
 #include <algorithm>
@@ -91,7 +92,9 @@ void wait(Job& job) {
     const uint64_t start = rprof::now_ns();
     pool().wait(job);
     ++counters.waits;
-    counters.waitNs += rprof::now_ns() - start;
+    const uint64_t waited = rprof::now_ns() - start;
+    counters.waitNs += waited;
+    precord::add_stall(waited);  // for the times of WWHD_PIPELINE_RECORD
 }
 
 void end_frame(uint64_t frame) {

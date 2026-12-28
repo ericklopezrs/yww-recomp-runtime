@@ -2437,6 +2437,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   if (vs && vs->mapping.tfStorageBindingPoint >= 0) return skipped("stream-out-unavailable");
   auto *ps = vk::translate(r, false, fs, fsKey, R.frame, g_shader_state_gen);
   rprof::mark(rprof::kShader);
+  if (precord::enabled() && vs && ps) precord::note_pair(vs->key, ps->key);
   if (!ps || (!ps->ready() && !ps->pending)) {
     if (trace) {
       LOG("[vk] frame=%llu draw=%llu unavailable-ps vs=%s ps=%s", frame, drawId,

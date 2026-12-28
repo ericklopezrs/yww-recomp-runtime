@@ -1,9 +1,14 @@
 #include "pipeline_record.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
+#include <mutex>
+#include <set>
 
 namespace gfxvk::precord {
 namespace {
@@ -63,6 +68,25 @@ Sink& sink() {
         return result;
     }();
     return s;
+}
+
+std::atomic<uint64_t> stalledNs{0};
+std::mutex timesMutex;
+
+// one line of times.txt: "<tag> <ms since the run started> <stalled ms> <rest>"
+void write_time(char tag, const std::string& rest) {
+    using Clock = std::chrono::steady_clock;
+    static const Clock::time_point start = Clock::now();
+    static bool marked = false;
+    std::lock_guard<std::mutex> lock(timesMutex);
+    FILE* file = fopen((sink().folder + "/times.txt").c_str(), "ab");
+    if (!file) return sink().fail("cannot write times.txt");
+    if (!marked) fprintf(file, "s %lld\n", static_cast<long long>(std::time(nullptr)));
+    marked = true;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    const bool ok = fprintf(file, "%c %lld %llu %s\n", tag, static_cast<long long>(ms),
+                            static_cast<unsigned long long>(stalledNs.load() / 1000000), rest.c_str()) > 0;
+    if (fclose(file) != 0 || !ok) sink().fail("cannot write times.txt");
 }
 
 }  // namespace
@@ -142,9 +166,28 @@ void write_pipeline(const PipelineRecord& r) {
     // opened per line: the game is often closed without a shutdown path
     FILE* file = fopen((sink().folder + "/pipelines.txt").c_str(), "ab");
     if (!file) return sink().fail("cannot write pipelines.txt");
+    write_time('p', format_line(r));
     const std::string line = format_line(r) + "\n";
     const bool ok = fwrite(line.data(), 1, line.size(), file) == line.size();
     if (fclose(file) != 0 || !ok) sink().fail("cannot write pipelines.txt");
 }
+
+void note_file(const std::string& guestPath) {
+    if (!enabled() || guestPath.size() < 4) return;
+    std::string extension = guestPath.substr(guestPath.size() - 4);
+    for (char& c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (extension == ".gfa") write_time('f', guestPath);
+}
+
+void note_pair(uint64_t vs, uint64_t ps) {
+    if (!enabled()) return;
+    static std::set<std::pair<uint64_t, uint64_t>> seen;  // render thread only
+    if (!seen.insert({vs, ps}).second) return;
+    char text[40];
+    snprintf(text, sizeof text, "%llx %llx", static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps));
+    write_time('n', text);
+}
+
+void add_stall(uint64_t nanoseconds) { stalledNs += nanoseconds; }
 
 }  // namespace gfxvk::precord

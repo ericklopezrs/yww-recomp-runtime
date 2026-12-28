@@ -40,7 +40,8 @@ using Latte::REGADDR;
 namespace {
 std::unordered_map<uint64_t, std::unique_ptr<Shader>> shaders;
 std::unordered_map<uint64_t, LatteFetchShader*> fetchShaders;
-struct ProgramHash { uint64_t hash = 0, frame = ~uint64_t{0}; };
+// bytes: the program as hashed, so that a revalidation only has to compare
+struct ProgramHash { uint64_t hash = 0, frame = ~uint64_t{0}; std::vector<uint8_t> bytes; };
 std::unordered_map<uint64_t, ProgramHash> programHashes;
 struct LastShader {
     const uint32_t* regs = nullptr;
@@ -209,7 +210,11 @@ uint64_t program_hash(uint32_t address, uint32_t size, uint64_t frame) {
     // Include size: the same address can refer to different program ranges.
     auto& entry = programHashes[(uint64_t(address) << 32) | size];
     if (frame == ~uint64_t{0} || entry.frame != frame) {
-        entry.hash = hash_bytes(ppc_ptr(address), size);
+        const uint8_t* program = ppc_ptr(address);
+        if (entry.bytes.size() != size || memcmp(entry.bytes.data(), program, size)) {
+            entry.bytes.assign(program, program + size);
+            entry.hash = hash_bytes(entry.bytes.data(), size);
+        }
         entry.frame = frame;
     }
     return entry.hash;

@@ -1,6 +1,7 @@
 // Vulkan draw submission. Guest state conventions follow Cemu (MPL-2.0).
 #include "shader_timing.h"
 #include "async_shaders.h"
+#include "pipeline_record.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
@@ -526,6 +527,37 @@ struct PipelineJob : Job {
   }
   void run() override;
 };
+// WWHD_PIPELINE_RECORD: the state as handed to the driver
+void record_pipeline(const PipelineJob& J) {
+  precord::PipelineRecord r;
+  r.vs = J.vs->key;
+  r.ps = J.ps ? J.ps->key : 0;
+  r.topology = J.ia.topology;
+  r.cull = J.rs.cullMode;
+  r.frontFace = J.rs.frontFace;
+  r.depthClamp = J.rs.depthClampEnable;
+  r.depthBias = J.rs.depthBiasEnable;
+  r.depthTest = J.ds.depthTestEnable;
+  r.depthWrite = J.ds.depthWriteEnable;
+  r.depthFunc = J.ds.depthCompareOp;
+  r.stencilTest = J.ds.stencilTestEnable;
+  r.depthFormat = J.rc.depthAttachmentFormat;
+  r.logicOpEnable = J.bs.logicOpEnable;
+  r.logicOp = J.bs.logicOp;
+  r.colorCount = J.bs.attachmentCount;
+  for (uint32_t i = 0; i < r.colorCount; ++i) {
+    const auto& b = J.cb[i];
+    r.format[i] = J.formats[i];
+    r.writeMask[i] = b.colorWriteMask;
+    r.blendEnable[i] = b.blendEnable;
+    if (b.blendEnable)
+      r.blendFactors[i] = b.srcColorBlendFactor | b.dstColorBlendFactor << 5 | b.colorBlendOp << 10 |
+                          b.srcAlphaBlendFactor << 15 | b.dstAlphaBlendFactor << 20 | b.alphaBlendOp << 25;
+  }
+  for (const auto& binding : J.bindings)
+    if (r.strideCount < r.stride.size()) r.stride[r.strideCount++] = binding.stride;
+  precord::write_pipeline(r);
+}
 struct Pipeline {
   std::shared_ptr<PipelineJob> job;  // set while a worker builds it
   VkPipeline pipeline{};
@@ -1225,6 +1257,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   J.ps = ps;
   J.layout = p.layout;
   J.stageCount = stageCount;
+  if (precord::enabled()) record_pipeline(J);
   bool deferred = false;
   if (!mayDefer)
     J.run();

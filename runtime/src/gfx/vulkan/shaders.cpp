@@ -8,6 +8,7 @@
 #include "render_prof.h"
 #include "shader_timing.h"
 #include "async_shaders.h"
+#include "pipeline_record.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
@@ -588,6 +589,19 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
     }
     return true;
 }
+// WWHD_PIPELINE_RECORD: what this translation read, for runtime/tools/shader_coverage.cpp
+void record_shader(const Shader& shader, const uint32_t* regs, uint64_t programHash, uint32_t size) {
+    precord::ShaderRecord record;
+    record.vertex = shader.vertex;
+    record.programHash = programHash;
+    record.programSize = size;
+    record.primitive = regs[REGADDR::VGT_PRIMITIVE_TYPE];
+    std::memcpy(record.context.data(), regs + precord::kContextBase, sizeof record.context);
+    const uint32_t textures = shader.vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS;
+    std::memcpy(record.textures.data(), regs + textures, sizeof record.textures);
+    record.glsl = shader.glsl;
+    precord::write_shader(shader.key, record);
+}
 std::unordered_map<uint64_t, uint64_t> verifiedKeys;  // legacy key -> full narrow key
 void first_difference(const std::string& a, const std::string& b, std::string& left, std::string& right) {
     size_t at = 0;
@@ -953,6 +967,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     shader->key = key;
     if (shader->mapping.genericFetch) shader->fetchLayouts.push_back(layout);
     if (vertex && stime::enabled()) ++stime::vsShaders;
+    if (precord::enabled()) record_shader(*shader, regs, base ^ (vertex ? 0x1111 : 0x2222), size);
     shaders.emplace(key, std::move(owned));
     variants.emplace(key, shader);
     shadersByOutput.emplace(output, shader);

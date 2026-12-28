@@ -221,6 +221,13 @@ HLE(gx2, GX2SetRasterizerClipControl) {
     set_reg(REGADDR::PA_CL_CLIP_CNTL, clip_control(arg(c, 0) & 1, arg(c, 1) & 1));
 }
 
+// The console's television: 720p, 16:9 (GX2TVScanMode: 576i 1, 480i 2, 480p 3, 720p 4, 1080i 6, 1080p 7;
+// GX2AspectRatio: 4:3 0, 16:9 1). Titles pick HUD margins and layout variants by these: left
+// unimplemented (0, 0) Yoshi's Woolly World takes an SD 4:3 set and pulls its HUD toward the middle.
+// The render size is not derived from them here: titles pass their own mode to GX2CalcTVSize.
+HLE(gx2, GX2GetSystemTVScanMode) { ret(c, 4); }
+HLE(gx2, GX2GetSystemTVAspectRatio) { ret(c, 1); }
+
 HLE(gx2, GX2SetViewport) {
     float x = fa(c, 0), y = fa(c, 1), w = fa(c, 2), h = fa(c, 3), n = fa(c, 4), f = fa(c, 5);
     set_reg(REGADDR::PA_CL_VPORT_XSCALE, gx2::fbits(w * 0.5f));

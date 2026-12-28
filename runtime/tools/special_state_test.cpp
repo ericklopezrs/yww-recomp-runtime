@@ -93,5 +93,15 @@ int main() {
     g_regs.clear();
     for (uint32_t state : {2u, 5u, 8u}) call("GX2SetSpecialState", state, 1);
     assert(g_regs.empty());
+    // the television queries: an HD 16:9 set
+    auto query = [](const char* name) {
+        Cpu c{};
+        c.r[3] = 0xDEADBEEF;
+        functions().at(name)(&c);
+        return c.r[3];
+    };
+    assert(query("GX2GetSystemTVScanMode") == 4);    // 720p
+    assert(query("GX2GetSystemTVAspectRatio") == 1);  // 16:9
+
     puts("special state test passed");
 }

@@ -35,6 +35,7 @@
 // kMaxBackoff frames) it is tried again.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -190,8 +191,16 @@ class Cache {
   Status lookup(const Key& key, uint32_t size, Entry*& e) {
     ++stats.lookups;
     const uint32_t epoch = epoch_.load(std::memory_order_acquire);
-    auto [it, inserted] = map_.try_emplace(key);
-    e = &it->second;
+    Slot& slot = front_[KeyHash{}(key) & (front_.size() - 1)];
+    bool inserted = false;
+    if (slot.entry && slot.key == key) {
+      e = slot.entry;
+    } else {
+      auto [it, added] = map_.try_emplace(key);
+      inserted = added;
+      e = &it->second;
+      slot = {key, e};
+    }
     Entry& x = *e;
     x.lastUse = frame_;
     if (inserted) {
@@ -282,6 +291,7 @@ class Cache {
       if (x.lastUse + kIdleFrames < frame_ && frame_ >= x.dynamicUntil) {
         if (x.region.valid()) ++stats.evictions;
         drop_region(x);
+        forget(it->first);
         it = map_.erase(it);
       } else ++it;
     }
@@ -301,6 +311,7 @@ class Cache {
   void clear() {
     for (auto& [k, x] : map_) drop_region(x);
     map_.clear();
+    front_.fill({});
   }
 
   uint64_t resident_bytes() const { return resident_; }
@@ -339,6 +350,16 @@ class Cache {
     std::vector<uint8_t>().swap(e.shadow);
     e.memoKey = ~uint64_t{0};
   }
+
+  struct Slot {
+    Key key;
+    Entry* entry = nullptr;
+  };
+  void forget(const Key& key) {
+    Slot& slot = front_[KeyHash{}(key) & (front_.size() - 1)];
+    if (slot.key == key) slot = {};
+  }
+  std::array<Slot, 8192> front_{};  // entries of the map, which never move until erased
 
   Backing& backing_;
   std::unordered_map<Key, Entry, KeyHash> map_;

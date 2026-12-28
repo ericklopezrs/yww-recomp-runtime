@@ -227,12 +227,16 @@ int main() {
     printf("dynamic ranges: ok (%d bypassed, %d uploads in 200 frames)\n", bypassed, misses);
 
     // 10. eviction of idle entries; their regions are retired (freed after the fence)
+    const uint32_t idle = 0x600000;
+    use(cache, idle, P);
     size_t before = cache.entries();
     cache.set_frame(frame += Cache::kIdleFrames + 100);
     assert(use(cache, a, 4 * P) == kHit);  // still used: kept
     cache.end_frame(backing.budget);
     assert(cache.entries() < before && cache.entries() >= 1);
     assert(use(cache, a, 4 * P) == kHit);
+    const size_t after = cache.entries();
+    assert(use(cache, idle, P) == kMiss && cache.entries() == after + 1);  // an evicted entry is gone
     backing.complete();
     // over budget: the least recently used regions go first
     for (uint32_t i = 0; i < 30; i++) {

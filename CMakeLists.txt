@@ -309,6 +309,12 @@ target_include_directories(write_watch_test PRIVATE runtime/src)
 target_compile_options(write_watch_test PRIVATE -UNDEBUG)
 target_link_libraries(write_watch_test PRIVATE Threads::Threads)
 # recompiled spin waits see other threads' stores (PPC_LOOP in runtime/include/ppc.h, issue #62):
+add_executable(special_state_test runtime/tools/special_state_test.cpp runtime/src/gx2/gx2_state.cpp)
+target_include_directories(special_state_test PRIVATE runtime/include runtime/src runtime/src/gx2)
+target_compile_options(special_state_test PRIVATE -UNDEBUG "SHELL:-include ${CEMU_DIR}/cemu_shim.h")
+target_link_libraries(special_state_test PRIVATE cemu_latte Threads::Threads)
+add_test(NAME special_state COMMAND special_state_test)
+
 add_executable(reloc_test runtime/tools/reloc_test.cpp runtime/src/rpx_reloc.cpp)
 add_test(NAME reloc COMMAND reloc_test)
 target_include_directories(reloc_test PRIVATE runtime/include)

@@ -170,9 +170,40 @@ HLE(gx2, GX2SetPolygonOffset) {
     set_reg(REGADDR::PA_SU_POLY_OFFSET_BACK_OFFSET, bits(2, 1));
     set_reg(REGADDR::PA_SU_POLY_OFFSET_CLAMP, bits(4, 1));
 }
-// Cemu's renderers act only on special states 0 (fast clear), 5 and 8; TP HD sets 2, which needs nothing
+static uint32 clip_control(bool raster, bool zclip) {
+    LATTE_PA_CL_CLIP_CNTL r;
+    r.set_ZCLIP_NEAR_DISABLE(!zclip).set_ZCLIP_FAR_DISABLE(!zclip);
+    r.set_DX_RASTERIZATION_KILL(!raster);
+    r.set_DX_CLIP_SPACE_DEF(false);
+    r.set_DX_LINEAR_ATTR_CLIP_ENA(true);
+    return r.getRawValue();
+}
+
+// Special state 0 ("fast clear"): positions are pixel coordinates, without the viewport transform,
+// with no clipping and Z in [0, 1]. Titles fill whole buffers with one quad this way.
+// DX_RASTERIZATION_KILL stays clear: these draws must reach the target, and the renderers drop
+// every draw that has that bit set.
+static void window_space(bool enable) {
+    LATTE_PA_CL_VTE_CNTL vte{};
+    uint32 clip;
+    if (enable) {
+        vte.set_VTX_XY_FMT(true).set_VTX_Z_FMT(true);
+        LATTE_PA_CL_CLIP_CNTL r{};
+        r.set_CLIP_DISABLE(true).set_DX_CLIP_SPACE_DEF(true);
+        clip = r.getRawValue();
+    } else {
+        vte.set_VPORT_X_OFFSET_ENA(true).set_VPORT_X_SCALE_ENA(true).set_VPORT_Y_OFFSET_ENA(true).set_VPORT_Y_SCALE_ENA(true);
+        vte.set_VPORT_Z_OFFSET_ENA(true).set_VPORT_Z_SCALE_ENA(true).set_VTX_W0_FMT(true);
+        clip = clip_control(true, true);
+    }
+    set_reg(REGADDR::PA_CL_VTE_CNTL, vte.getRawValue());
+    set_reg(REGADDR::PA_CL_CLIP_CNTL, clip);
+}
+
+// Of the other states, Cemu's renderers act only on 5 and 8; TP HD sets 2, which needs nothing
 HLE(gx2, GX2SetSpecialState) {
     const uint32 state = arg(c, 0);
+    if (state == 0) return window_space(arg(c, 1) != 0);
     if (state == 2) return;
     static const bool trace = [] {
         const char* value = std::getenv("WWHD_TRACE_SPECIAL_STATE");
@@ -187,13 +218,7 @@ HLE(gx2, GX2SetSpecialState) {
 }
 
 HLE(gx2, GX2SetRasterizerClipControl) {
-    LATTE_PA_CL_CLIP_CNTL r;
-    bool raster = arg(c, 0) & 1, zclip = arg(c, 1) & 1;
-    r.set_ZCLIP_NEAR_DISABLE(!zclip).set_ZCLIP_FAR_DISABLE(!zclip);
-    r.set_DX_RASTERIZATION_KILL(!raster);
-    r.set_DX_CLIP_SPACE_DEF(false);
-    r.set_DX_LINEAR_ATTR_CLIP_ENA(true);
-    set_reg(REGADDR::PA_CL_CLIP_CNTL, r.getRawValue());
+    set_reg(REGADDR::PA_CL_CLIP_CNTL, clip_control(arg(c, 0) & 1, arg(c, 1) & 1));
 }
 
 HLE(gx2, GX2SetViewport) {

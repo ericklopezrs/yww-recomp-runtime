@@ -29,6 +29,10 @@ struct Surface {
  bool isDepth=false,gpuWritten=false,dirty=true;
  uint64_t writeSeq=0,contentHash=0,lastCheckedFrame=~0ull,sparseHash=0;
  bool formatViews=false; // another surface at this address has the same texel bits in another format (adopt_newer_alias)
+ // a colour surface at the address of a D32 float depth buffer: depth written after the colour is
+ // copied over before the next colour use (adopt_depth_bits), through aliasScratch
+ bool depthAlias=false; Buffer aliasScratch;
+ uint64_t valueSeq=0; // writeSeq of the last write that changed the values (not a depth test alone)
  uint64_t writtenBackSeq=0; // writeSeq when last written back to guest memory (linear surfaces, write_back_linear_targets)
  // CPU textures: write stamp (write_watch.h) of all levels' pages at the last full check
  uint64_t watchStamp=0; bool watched=false;
@@ -208,7 +212,7 @@ enum class DepthCopyOverride { None, Draw, Unsupported };
 extern DepthCopyOverride g_depthCopyOverride;
 float res_scale();void set_res_scale(float);void latch_res_scale();
 uint64_t next_write_seq();
-inline void mark_gpu_written(Surface* s){s->gpuWritten=true;s->writeSeq=next_write_seq();}
+inline void mark_gpu_written(Surface* s){s->gpuWritten=true;s->writeSeq=s->valueSeq=next_write_seq();}
 }
 
 namespace gfxvk { void reset_feedback_images(); } // Call before device teardown, then drain retirements.

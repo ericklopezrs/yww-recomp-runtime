@@ -396,6 +396,51 @@ void volume_target_check() {
  require(other&&other!=s&&other->imageType==VK_IMAGE_TYPE_2D,"a 2D sampled view got the rendered volume");
  fprintf(stderr,"[renderer smoke] volume render target slice, clear isolation and 3D sampling passed\n");
 }
+// One address as D32 float depth buffer and as RGBA8 colour buffer (adopt_depth_bits), looked up as
+// the draws do it: color_target and depth_target on the context registers.
+void depth_alias_check() {
+ const uint32_t w=64,h=32;
+ std::vector<uint32_t> regs(0x10000,0);
+ const uint32_t addr=mem::host_alloc(w*h*4,256);
+ const uint32_t size=(w/8-1)|((w*h/64-1)<<10);
+ regs[mmCB_COLOR0_BASE]=addr;regs[mmCB_COLOR0_SIZE]=size;regs[mmCB_COLOR0_INFO]=0x1Au<<2;  // RGBA8 unorm
+ regs[mmCB_COLOR0_TILE]=w;regs[mmCB_COLOR0_FRAG]=h;
+ regs[mmDB_DEPTH_BASE]=addr;regs[mmDB_DEPTH_SIZE]=size;regs[mmDB_DEPTH_INFO]=6;  // D32 float
+ regs[mmDB_HTILE_DATA_BASE]=(w<<16)|h;
+ uint32_t slice=0;
+ Surface* color=color_target(regs.data(),0,&slice);
+ Surface* depth=depth_target(regs.data(),&slice);
+ require(color&&depth&&depth->fmt.pixel==VK_FORMAT_D32_SFLOAT&&color->depthAlias,"depth alias surfaces");
+ const float blue[4]={0,0,1,1};
+ auto write_depth=[&](float value) {
+  transition_image(depth,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+  VkClearDepthStencilValue v{value,0};VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,1};
+  vkCmdClearDepthStencilImage(command_buffer(),depth->image,depth->layout,&v,1,&range);mark_gpu_written(depth);
+ };
+ auto expect_color=[&](uint32_t rgba,const char* what) {
+  require(color_target(regs.data(),0,&slice)==color,"depth alias changed the colour surface");
+  Buffer b=create_readback_buffer(w*h*4);
+  transition_image(color,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+  VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={color->extent.width,color->extent.height,1};
+  auto c=command_buffer();vkCmdCopyImageToBuffer(c,color->image,color->layout,b.buffer,1,&copy);
+  VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=b.buffer;barrier.size=VK_WHOLE_SIZE;
+  vkCmdPipelineBarrier(c,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
+  flush();
+  size_t bad=0;const size_t texels=size_t(color->extent.width)*color->extent.height;
+  for(size_t i=0;i<texels;++i) {uint32_t v;memcpy(&v,static_cast<const uint8_t*>(b.mapped)+i*4,4);bad+=v!=rgba;}
+  defer_buffer(b);require(!bad,what);
+ };
+ clear_image(*color,blue);write_depth(0.5f);
+ expect_color(0x3F000000u,"depth written after the colour did not reach it");
+ clear_image(*color,blue);
+ expect_color(0xFFFF0000u,"colour written after the depth was overwritten");
+ const uint64_t valueSeq=depth->valueSeq;
+ mark_gpu_written(depth);depth->valueSeq=valueSeq;  // a draw that only tests depth
+ expect_color(0xFFFF0000u,"a depth test alone replaced the colour");
+ write_depth(0.0f);
+ expect_color(0,"a depth clear did not clear the colour mask");
+ fprintf(stderr,"[renderer smoke] depth written over a colour buffer reaches it, and only when newer\n");
+}
 void triangle(Surface& s) {
  struct Resources {
   VkShaderModule vs=VK_NULL_HANDLE,ps=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkPipeline pipeline=VK_NULL_HANDLE;
@@ -710,7 +755,7 @@ int renderer_smoke_test() {
    for(size_t i=0;i<stencils.size();++i){float value;memcpy(&value,depths.data()+i*4,4);require(value==0.25f&&stencils[i]==0xa5,"depth/stencil clear differs");}
    fprintf(stderr,"[renderer smoke] depth/stencil upload and clear passed\n");
    depth_copy_check();
-   volume_target_check();
+   volume_target_check(); depth_alias_check();
    Image rendered(64,64,0x1a);dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
    if(R.tv.scan)destroy_surface_image(R.tv.scan.get());R.tv.scan=std::make_unique<Surface>();auto& scan=*R.tv.scan;scan.width=64;scan.height=64;scan.format=0x1a;scan.fmt=format_info(scan.format,false);create_surface_image(&scan,false);resample(&rendered.s,&scan,1);mark_gpu_written(&scan);
    auto capturePath=std::filesystem::temp_directory_path()/("wwhd-vulkan-smoke-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".png");

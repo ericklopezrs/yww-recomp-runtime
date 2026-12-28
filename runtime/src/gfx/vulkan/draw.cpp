@@ -11,6 +11,7 @@
 #include "buffer_cache.h"
 #include "render_prof.h"
 #include "runtime.h"
+#include "gx2/depth_range.h"
 #include "gx2/rect_list.h"
 #include "gx2/gx2.h"
 #include "gx2/gx2_regs.h"
@@ -2852,12 +2853,13 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
         zo = f32(r[REGADDR::PA_CL_VPORT_ZOFFSET]);
   LATTE_PA_CL_CLIP_CNTL clip;
   std::memcpy(&clip, r + REGADDR::PA_CL_CLIP_CNTL, 4);
+  const auto depthRange = gx2::viewport_depth_range(r[REGADDR::PA_CL_VTE_CNTL], clip.get_DX_CLIP_SPACE_DEF(), zo, zs);
   VkViewport vp{(xo - xs) * sx,
                 (yo - ys) * sy,
                 xs * 2 * sx,
                 ys * 2 * sy,
-                clip.get_DX_CLIP_SPACE_DEF() ? zo : zo - zs,
-                zo + zs};
+                depthRange.minimum,
+                depthRange.maximum};
   {
     // G3 diagnostic: shape of the submitted draws (full-screen quads vs real geometry).
     static int vpLogged = 0;
@@ -3094,7 +3096,12 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
           frame, drawId, color->addr, static_cast<void*>(color),
           static_cast<unsigned long long>(color->writeSeq));
   }
-  if (depth) mark_gpu_written(depth);
+  if (depth) {
+    // a depth buffer that was only tested keeps its values (Surface::valueSeq)
+    const uint64_t valueSeq = depth->valueSeq;
+    mark_gpu_written(depth);
+    if ((r[REGADDR::DB_DEPTH_CONTROL] & 6u) != 6u) depth->valueSeq = valueSeq;  // Z_ENABLE, Z_WRITE_ENABLE
+  }
   if (trace) LOG("[vk] frame=%llu draw=%llu issued", frame, drawId);
   R.drawCount++;
   static const uint32_t drawBatch = parse_draw_batch(std::getenv("WWHD_VK_DRAW_BATCH"));

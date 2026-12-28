@@ -532,6 +532,7 @@ void create_surface_image(Surface* s, bool forRendering, VkExtent3D explicitExte
 }
 void destroy_surface_image(Surface* s) {
     if(!s||!s->image)return;
+    if(s->aliasScratch.buffer){defer_buffer(s->aliasScratch);s->aliasScratch={};}
     auto views=std::move(s->layerViews);if(s->view)views.push_back(s->view);
     for(auto& [key,view]:s->sampledViews)if(view)views.push_back(view);s->sampledViews.clear();
     defer_surface_image(s->image,s->memory,std::move(views));
@@ -899,7 +900,51 @@ static Surface* rescale(Surface* s) {
 // texel bits, e.g. RGBA8 and RGBA8 sRGB: the Picto Box draws its picture through the sRGB view and
 // then through the plain one (issue #53). Each format gets its own image here, so before one is
 // used, take over the texels of a more recent compatible one (a raw copy, as the memory is shared).
+// Memory used as a depth buffer and as a colour buffer: titles clear a mask by drawing depth over it
+// (Yoshi's Woolly World, the reveal mask of hidden areas, which otherwise only accumulates). The two
+// are separate images here, so depth values newer than every colour write are copied bit for bit.
+static bool depth_aliasable(const Surface* depth) { return depth->isDepth&&depth->format==0x80E; }
+static void adopt_depth_bits(Surface* s) {
+    Surface* depth=nullptr;uint64_t colorSeq=0;
+    auto range=R.surfaces.equal_range(s->addr);
+    for(auto it=range.first;it!=range.second;++it) {
+        Surface* o=it->second.get();
+        if(!o->gpuWritten||!o->image)continue;
+        if(!o->isDepth)colorSeq=std::max(colorSeq,o->writeSeq);
+        else if(depth_aliasable(o)&&(!depth||o->valueSeq>depth->valueSeq))depth=o;
+    }
+    if(!depth||depth->valueSeq<=colorSeq)return;
+    if(s->fmt.compressed||s->fmt.convert!=Convert::NONE||s->fmt.hostBytesPerBlock!=4||s->imageType!=VK_IMAGE_TYPE_2D||
+       s->arrayLayers!=1||s->extent.width!=depth->extent.width||s->extent.height!=depth->extent.height)return;
+    const VkDeviceSize size=VkDeviceSize(s->extent.width)*s->extent.height*4;
+    if(s->aliasScratch.size<size) {
+        if(s->aliasScratch.buffer)defer_buffer(s->aliasScratch);
+        s->aliasScratch=create_buffer(size,VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
+    end_encoder();
+    transition_image(depth,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+    transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    auto cmd=command_buffer();
+    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer=s->aliasScratch.buffer;barrier.size=VK_WHOLE_SIZE;
+    auto order=[&](VkAccessFlags before,VkAccessFlags after) {
+        barrier.srcAccessMask=before;barrier.dstAccessMask=after;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&barrier,0,nullptr);
+    };
+    order(VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);  // the previous copy out of it
+    VkBufferImageCopy region{};region.imageSubresource={VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1};
+    region.imageExtent={s->extent.width,s->extent.height,1};
+    vkCmdCopyImageToBuffer(cmd,depth->image,depth->layout,s->aliasScratch.buffer,1,&region);
+    order(VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+    region.imageSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;
+    vkCmdCopyBufferToImage(cmd,s->aliasScratch.buffer,s->image,s->layout,1,&region);
+    transition_image(depth,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);transition_image(s,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    mark_gpu_written(s);
+}
 static Surface* adopt_newer_alias(Surface* s) {
+    if(s&&s->depthAlias&&s->image)adopt_depth_bits(s);
     if(!s||!s->formatViews||!s->image)return s;  // the common case: one view per address, nothing to do
     Surface* newest=nullptr;
     auto range=R.surfaces.equal_range(s->addr);
@@ -970,6 +1015,14 @@ Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
             if(o!=raw&&!o->isDepth&&!o->fmt.compressed&&o->fmt.convert==Convert::NONE&&o->format!=raw->format&&(o->format&0x3F)==(raw->format&0x3F)&&
                o->fmt.hostBytesPerBlock==raw->fmt.hostBytesPerBlock)
                 o->formatViews=raw->formatViews=true;
+        }
+    }
+    {   // colour and depth at one address (adopt_depth_bits): flag the colour surfaces
+        auto views=R.surfaces.equal_range(d.addr);
+        for(auto it=views.first;it!=views.second;++it) {
+            Surface* o=it->second.get();
+            if(raw->isDepth&&depth_aliasable(raw)&&!o->isDepth)o->depthAlias=true;
+            else if(!raw->isDepth&&depth_aliasable(o))raw->depthAlias=true;
         }
     }
     if(!raw->isDepth&&static_cast<Latte::E_HWTILEMODE>(raw->tileMode)==Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED)R.linearTargets.push_back(raw);

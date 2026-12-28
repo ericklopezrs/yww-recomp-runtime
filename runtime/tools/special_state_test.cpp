@@ -1,5 +1,6 @@
 // GX2SetSpecialState(0, on) switches to window-space positions, and off restores the normal
 // transform. Links gx2_state.cpp alone and calls the registered HLE functions: no game, no GPU.
+#include "gx2/depth_range.h"
 #include "gx2/gx2.h"
 #include "gx2/gx2_cmd.h"
 #include "gx2/gx2_regs.h"
@@ -66,6 +67,10 @@ int main() {
     assert(clip & (1u << 19));   // Z in [0, 1]
     assert(!(clip & (1u << 22)));  // the renderers skip draws with rasterization killed
 
+    // no viewport Z transform either: what the shader exports is what the depth buffer gets
+    const auto raw = gx2::viewport_depth_range(vte, true, 0.5f, 0.5f);
+    assert(raw.minimum == 0.0f && raw.maximum == 1.0f);
+
     // the game's fill rect in this state: GX2DrawEx(RECTS, 4) with the corners row by row
     assert(gx2::four_vertex_rect_primitive(vte) == 6);
     assert_covers_once(gx2::four_vertex_rect_primitive(vte), {{{0, 0}, {1, 0}, {0, 1}, {1, 1}}});
@@ -74,6 +79,9 @@ int main() {
     // with the viewport transform, corners in quad order stay a quad
     const uint32_t normal = g_regs.at(REGADDR::PA_CL_VTE_CNTL);
     assert(gx2::four_vertex_rect_primitive(normal) == 0x13);
+    const auto viewport = gx2::viewport_depth_range(normal, false, 0.5f, 0.5f);
+    assert(viewport.minimum == 0.0f && viewport.maximum == 1.0f);
+    assert(gx2::viewport_depth_range(normal, true, 0.5f, 0.5f).minimum == 0.5f);
     assert_covers_once(gx2::four_vertex_rect_primitive(normal), {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}});
     assert(g_regs.at(REGADDR::PA_CL_VTE_CNTL) == 0x43F);
     const uint32_t restored = g_regs.at(REGADDR::PA_CL_CLIP_CNTL);

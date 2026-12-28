@@ -2,6 +2,7 @@
 #include "shader_timing.h"
 #include "async_shaders.h"
 #include "pipeline_record.h"
+#include "frame_capture.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
@@ -2002,6 +2003,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
       continue;
     }
     upload_surface(s);
+    framecap::texture(sh->vertex, unit, s);
     int scaleOffset = sh->uniforms.offset_texScale[unit];
     if (scaleOffset >= 0 && size_t(scaleOffset) + 8 <= supportUniforms.size()) {
       const float scale[] = {s->sx, s->sy};
@@ -2384,7 +2386,9 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
         r[mmSQ_PGM_START_VS], r[mmSQ_PGM_START_ES], r[mmSQ_PGM_START_GS], r[mmSQ_PGM_START_PS],
         r[REGADDR::VGT_GS_MODE], r[mmVGT_STRMOUT_EN], r[mmVGT_STRMOUT_BUFFER_EN],
         r[REGADDR::PA_CL_CLIP_CNTL], r[REGADDR::CB_TARGET_MASK], r[REGADDR::DB_DEPTH_CONTROL]);
+  framecap::before_draw(r);
   auto skipped = [&](const char *reason) {
+    framecap::skipped(reason);
     if (trace)
       LOG("[vk] frame=%llu draw=%llu skipped=%s cb0=%08X", frame, drawId,
           reason, r[mmCB_COLOR0_BASE]);
@@ -2889,6 +2893,9 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
         sc.extent.width, sc.extent.height, static_cast<unsigned long long>(vs->key),
         static_cast<unsigned long long>(ps->key), r[REGADDR::CB_COLOR_CONTROL],
         r[REGADDR::CB_BLEND0_CONTROL]);
+  if (framecap::active())
+    framecap::draw({r, prim, count, indexType, indexAddr, baseVertex, instances, vs, ps, fs, &colors, depth,
+                    {vp.x, vp.y, vp.width, vp.height}, {x, y, sc.extent.width, sc.extent.height}});
   if (!state.scissorValid || state.scissor.offset.x != sc.offset.x ||
       state.scissor.offset.y != sc.offset.y ||
       state.scissor.extent.width != sc.extent.width ||

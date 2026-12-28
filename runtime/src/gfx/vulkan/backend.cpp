@@ -4,6 +4,7 @@
 #if defined(__APPLE__) && !defined(WWHD_SDL_HOST)
 #define VK_USE_PLATFORM_METAL_EXT  // VK_EXT_metal_surface: AppKit views' CAMetalLayers
 #endif
+#include "frame_capture.h"
 #include "shader_timing.h"
 #include "async_shaders.h"
 #include "backend.h"
@@ -1342,6 +1343,7 @@ void copy_to_scan(uint32_t cb, uint32_t target) {
   }
   if (!src)
     return;
+  framecap::event("copy-to-scan target=%u src=%08X %ux%u", target, src->addr, src->extent.width, src->extent.height);
   if (!s.scan || s.scan->extent.width != src->extent.width ||
       s.scan->extent.height != src->extent.height ||
       s.scan->fmt.pixel != src->fmt.pixel) {
@@ -1369,6 +1371,7 @@ static void dump_scan(Screen &s, const std::string &path) {
 static void request_present_dump(const std::string& path) { gfx::request_present_dump(path); }
 static std::atomic<bool> captureRequested{false};
 void request_capture() { captureRequested = true; }
+void dump_scan_image(const char* path) { dump_scan(R.tv, path); }
 static void frame_dumps(uint64_t frame) {
   if (requested_dump_frame(frame)) {
     dump_scan(R.tv, "frame_" + std::to_string(frame) + ".png");
@@ -1380,7 +1383,9 @@ static void frame_dumps(uint64_t frame) {
   // scripts it when WWHD_CAPTURE_PATH is not used); the Metal renderer also writes a draw log
   static const uint64_t scripted = getenv("WWHD_CAPTURE") && !getenv("WWHD_CAPTURE_PATH")
                                        ? strtoull(getenv("WWHD_CAPTURE"), nullptr, 10) : ~0ull;
-  if (captureRequested.exchange(false) || frame == scripted) {
+  const bool requested = captureRequested.exchange(false) || frame == scripted;
+  framecap::frame_boundary(requested);
+  if (requested) {
     char dir[64];
     time_t t = time(nullptr);
     strftime(dir, sizeof dir, "captures/%Y%m%d-%H%M%S", localtime(&t));
@@ -2524,6 +2529,9 @@ void run_main_loop() {
       if (event.type == SDL_EVENT_QUIT) quit_game();
       if (close_request(event)) continue;
       if (fullscreen_key(event)) continue;
+      // F12: capture (the same as Graphics > Capture frame)
+      if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode == SDL_SCANCODE_F12)
+        request_capture();
       if (drc_key(event)) continue;
       if (gamepad_touch(event)) continue;
       input::handle_event(event);

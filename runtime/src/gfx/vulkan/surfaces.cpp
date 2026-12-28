@@ -1,3 +1,4 @@
+#include "frame_capture.h"
 #include "mods/cemu_pack.h"
 // Guest surfaces backed by Vulkan images. LatteAddrLib supplies guest tiling geometry.
 #include "backend.h"
@@ -1057,6 +1058,7 @@ void upload_surface(Surface* s) {
     s->contentHash=hash;s->writeSeq=next_write_seq();s->dirty=false;++g_stat_uploads;
 }
 void clear_color(const uint32_t*,uint32_t cb,const float rgba[4]) {
+    if(framecap::active()){auto* c=surface_from_color_buffer(cb,nullptr,nullptr);framecap::event("clear-color addr=%08X value=%.3f,%.3f,%.3f,%.3f",c?c->addr:0,rgba[0],rgba[1],rgba[2],rgba[3]);}
     uint32_t first,num;auto* s=surface_from_color_buffer(cb,&first,&num);if(!s)return;
     if(s->fmt.depth||s->fmt.compressed)throw std::runtime_error("GX2 clear color requires an uncompressed color surface");
     VkClearColorValue value{};
@@ -1086,6 +1088,7 @@ void clear_color(const uint32_t*,uint32_t cb,const float rgba[4]) {
     vkCmdClearColorImage(command_buffer(),s->image,s->layout,&value,1,&range);mark_gpu_written(s);
 }
 void clear_depth_stencil(const uint32_t*,uint32_t db,float depth,uint32_t stencil,uint32_t flags) {
+    if(framecap::active()){auto* c=surface_from_depth_buffer(db,nullptr,nullptr);framecap::event("clear-depth addr=%08X depth=%.3f stencil=%u flags=%u",c?c->addr:0,depth,stencil,flags);}
     uint32_t first,num;auto* s=surface_from_depth_buffer(db,&first,&num);if(!s)return;
     VkImageAspectFlags aspects=0;if(flags&1)aspects|=VK_IMAGE_ASPECT_DEPTH_BIT;if((flags&2)&&s->fmt.stencil)aspects|=VK_IMAGE_ASPECT_STENCIL_BIT;
     if(!aspects)return;
@@ -1265,6 +1268,12 @@ void copy_surface_impl(uint32_t srcAddr,uint32_t srcMip,uint32_t srcSlice,uint32
     for(auto& [address,image]:R.surfaces)if(address==dbase){image->gpuWritten=false;image->dirty=true;image->lastCheckedFrame=~0ull;}
 }
 void copy_surface(uint32_t src,uint32_t srcMip,uint32_t srcSlice,uint32_t dst,uint32_t dstMip,uint32_t dstSlice) {
+    if(framecap::active()) {
+        const auto* a=reinterpret_cast<const GX2Surface*>(mem::ptr(src));const auto* b=reinterpret_cast<const GX2Surface*>(mem::ptr(dst));
+        framecap::event("copy src=%08X %ux%u tile=%u swizzle=%X mip=%u slice=%u dst=%08X %ux%u tile=%u swizzle=%X mip=%u slice=%u",
+            uint32_t(a->imagePtr),uint32_t(a->width),uint32_t(a->height),uint32_t(a->tileMode.value()),uint32_t(a->swizzle),srcMip,srcSlice,
+            uint32_t(b->imagePtr),uint32_t(b->width),uint32_t(b->height),uint32_t(b->tileMode.value()),uint32_t(b->swizzle),dstMip,dstSlice);
+    }
     copy_surface_impl(src,srcMip,srcSlice,dst,dstMip,dstSlice);
 }
 void invalidate(uint32_t flags,uint32_t addr,uint32_t size) {

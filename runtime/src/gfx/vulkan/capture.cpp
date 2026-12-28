@@ -45,6 +45,8 @@ std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb) {
  case VK_FORMAT_R8G8B8A8_SRGB:case VK_FORMAT_B8G8R8A8_SRGB:alreadySrgb=true;[[fallthrough]];
  case VK_FORMAT_R8G8B8A8_UNORM:case VK_FORMAT_B8G8R8A8_UNORM:case VK_FORMAT_A2B10G10R10_UNORM_PACK32:case VK_FORMAT_B10G11R11_UFLOAT_PACK32:bytes=4;break;
  case VK_FORMAT_R8_UNORM:bytes=1;break;
+ case VK_FORMAT_R8G8_UNORM:case VK_FORMAT_R16_SFLOAT:case VK_FORMAT_R16_UNORM:case VK_FORMAT_D16_UNORM:bytes=2;break;
+ case VK_FORMAT_R16G16_SFLOAT:case VK_FORMAT_R32_SFLOAT:case VK_FORMAT_D32_SFLOAT:case VK_FORMAT_D32_SFLOAT_S8_UINT:case VK_FORMAT_D24_UNORM_S8_UINT:bytes=4;break;
  case VK_FORMAT_R16G16B16A16_SFLOAT:bytes=8;break;
  case VK_FORMAT_R32G32B32A32_SFLOAT:bytes=16;break;
  default:throw std::runtime_error("unsupported TV PNG capture VkFormat "+std::to_string(source.fmt.pixel));
@@ -55,7 +57,7 @@ std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb) {
  Buffer buffer=create_readback_buffer(count*bytes);
  try {
   transition_image(&source,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
-  VkBufferImageCopy region{};region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageExtent={width,height,1};auto cmd=command_buffer();vkCmdCopyImageToBuffer(cmd,source.image,source.layout,buffer.buffer,1,&region);
+  VkBufferImageCopy region{};region.imageSubresource={VkImageAspectFlags(source.fmt.depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT),0,0,1};region.imageExtent={width,height,1};auto cmd=command_buffer();vkCmdCopyImageToBuffer(cmd,source.image,source.layout,buffer.buffer,1,&region);
   VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=buffer.buffer;barrier.size=VK_WHOLE_SIZE;
   vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);flush();
   const auto* raw=static_cast<const uint8_t*>(buffer.mapped);std::vector<uint8_t> rgba(count*4);
@@ -69,6 +71,11 @@ std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb) {
    case VK_FORMAT_R16G16B16A16_SFLOAT:for(unsigned c=0;c<3;++c){uint16_t v;memcpy(&v,pixel+c*2,2);color[c]=half(v);}break;
    case VK_FORMAT_R32G32B32A32_SFLOAT:memcpy(color,pixel,12);break;
    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:{uint32_t v;memcpy(&v,pixel,4);for(unsigned c=0;c<3;++c){unsigned bits=c==2?5:6,offset=c==2?22:c*11,m=(v>>offset)&((1u<<bits)-1),e=(v>>(offset+bits))&31;color[c]=e==31?(m?std::numeric_limits<float>::quiet_NaN():std::numeric_limits<float>::infinity()):e?std::ldexp(1.0f+float(m)/(1u<<bits),int(e)-15):std::ldexp(float(m)/(1u<<bits),-14);}break;}
+   case VK_FORMAT_R8G8_UNORM:color[0]=pixel[0]/255.0f;color[1]=pixel[1]/255.0f;break;
+   case VK_FORMAT_R16_SFLOAT:case VK_FORMAT_R16G16_SFLOAT:{uint16_t v[2]{};memcpy(v,pixel,bytes);color[0]=half(v[0]);color[1]=bytes==4?half(v[1]):color[0];color[2]=bytes==4?0:color[0];break;}
+   case VK_FORMAT_R16_UNORM:case VK_FORMAT_D16_UNORM:{uint16_t v;memcpy(&v,pixel,2);color[0]=color[1]=color[2]=v/65535.0f;break;}
+   case VK_FORMAT_R32_SFLOAT:case VK_FORMAT_D32_SFLOAT:case VK_FORMAT_D32_SFLOAT_S8_UINT:{float v;memcpy(&v,pixel,4);color[0]=color[1]=color[2]=v;break;}
+   case VK_FORMAT_D24_UNORM_S8_UINT:{uint32_t v;memcpy(&v,pixel,4);color[0]=color[1]=color[2]=float(v&0xFFFFFF)/16777215.0f;break;}
    default:break;
    }
    for(unsigned c=0;c<3;++c){float v=color[c];if(encodeSrgb&&!alreadySrgb)v=v<=0.0031308f?v*12.92f:1.055f*std::pow(v,1/2.4f)-0.055f;rgba[i*4+c]=quantize(v);}rgba[i*4+3]=255;

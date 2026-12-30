@@ -7,6 +7,7 @@
 #include "frame_capture.h"
 #include "shader_timing.h"
 #include "async_shaders.h"
+#include "prepare.h"
 #include "backend.h"
 #include "buffer_cache.h"
 #include "render_prof.h"
@@ -109,7 +110,7 @@ std::array<uint8_t,pipelineCacheWrapperSize> pipeline_cache_wrapper(const std::v
   }
   return header;
 }
-bool unpack_pipeline_cache(std::vector<uint8_t>& file) {
+bool unpack_pipeline_cache(std::vector<uint8_t>& file,size_t maxBytes=maxPipelineCacheBytes) {
   if (file.size()<pipelineCacheWrapperSize ||
       !std::equal(pipelineCacheMagic.begin(),pipelineCacheMagic.end(),file.begin())) return false;
   auto word64=[&](size_t offset) {
@@ -118,7 +119,7 @@ bool unpack_pipeline_cache(std::vector<uint8_t>& file) {
     return value;
   };
   uint64_t size=word64(8);
-  if (size<16+VK_UUID_SIZE || size>maxPipelineCacheBytes ||
+  if (size<16+VK_UUID_SIZE || size>maxBytes ||
       size!=file.size()-pipelineCacheWrapperSize) return false;
   if (word64(16)!=pipeline_cache_checksum(file.data()+pipelineCacheWrapperSize,size)) return false;
   file.erase(file.begin(),file.begin()+pipelineCacheWrapperSize);
@@ -209,7 +210,8 @@ PipelineCacheWriteResult write_pipeline_cache(VkDevice device,
                                               VkPipelineCache cache,
                                               std::string path,
                                               uint64_t revision,
-                                              uint64_t changedFrame) {
+                                              uint64_t changedFrame,
+                                              size_t maxBytes) {
   PipelineCacheWriteResult result;
   result.revision=revision;result.changedFrame=changedFrame;
   auto start=std::chrono::steady_clock::now();
@@ -217,7 +219,7 @@ PipelineCacheWriteResult write_pipeline_cache(VkDevice device,
   try {
     size_t size=0;
     if (vkGetPipelineCacheData(device,cache,&size,nullptr)!=VK_SUCCESS ||
-        size<16+VK_UUID_SIZE || size>maxPipelineCacheBytes)
+        size<16+VK_UUID_SIZE || size>maxBytes)
       throw std::runtime_error("pipeline cache size "+std::to_string(size)+" not saved");
     std::vector<uint8_t> bytes(size);
     // VK_INCOMPLETE: pipelines were added between the calls; a later checkpoint retries.
@@ -275,7 +277,8 @@ void start_pipeline_cache_write() {
   if (pipelineCacheWrite.valid() || !R.pipelineCache ||
       !R.pipelineCacheDirty || pipelineCachePath.empty()) return;
   pipelineCacheWrite=std::async(std::launch::async,write_pipeline_cache,
-      R.device,R.pipelineCache,pipelineCachePath,R.pipelineCreates,R.pipelineCacheChangedFrame);
+      R.device,R.pipelineCache,pipelineCachePath,R.pipelineCreates,R.pipelineCacheChangedFrame,
+      maxPipelineCacheBytes);
 }
 void checkpoint_pipeline_cache() try {
   poll_pipeline_cache_write(false);
@@ -296,6 +299,30 @@ void save_pipeline_cache() try {
   poll_pipeline_cache_write(true);
 } catch (const std::exception& error) {
   LOG("[vulkan cache] save skipped after error: %s",error.what());
+}
+VkPipelineCache load_pipeline_cache_file(const std::string& path,size_t maxBytes,size_t& bytes) {
+  std::vector<uint8_t> data;
+  std::error_code ec;
+  const uintmax_t size=std::filesystem::file_size(path,ec);
+  if (!ec && size>=pipelineCacheWrapperSize+16+VK_UUID_SIZE && size<=maxBytes+pipelineCacheWrapperSize) {
+    if (FILE* file=std::fopen(path.c_str(),"rb")) {
+      data.resize(size);
+      if (std::fread(data.data(),1,data.size(),file)!=data.size() || !unpack_pipeline_cache(data,maxBytes))
+        data.clear();
+      std::fclose(file);
+    }
+  }
+  VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+  ci.initialDataSize=data.size();ci.pInitialData=data.empty()?nullptr:data.data();
+  VkPipelineCache cache=VK_NULL_HANDLE;
+  bytes=data.size();
+  if (vkCreatePipelineCache(R.device,&ci,nullptr,&cache)!=VK_SUCCESS) { cache=VK_NULL_HANDLE; bytes=0; }
+  return cache;
+}
+bool write_pipeline_cache_file(VkPipelineCache cache,const std::string& path,size_t maxBytes,size_t& bytes,std::string& error) {
+  const auto result=write_pipeline_cache(R.device,cache,path,0,0,maxBytes);
+  bytes=result.size;error=result.error;
+  return result.written;
 }
 void vk_check(VkResult r, const char *op) {
   if (r != VK_SUCCESS)
@@ -2044,7 +2071,7 @@ static void init_device(std::vector<const char *> extensions,
   VkPhysicalDeviceVulkan13Features f13{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   // WWHD_VK_ASYNC_SHADERS asks the driver whether a pipeline needs compiling (Vulkan 1.3 devices)
-  if (async::enabled() && !R.dynamicRenderingKHR && deviceApi >= VK_API_VERSION_1_3) {
+  if ((async::enabled() || prep::wanted()) && !R.dynamicRenderingKHR && deviceApi >= VK_API_VERSION_1_3) {
     VkPhysicalDeviceVulkan13Features available13{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -2124,6 +2151,7 @@ static void init_device(std::vector<const char *> extensions,
   init_gpu_timestamp_queries();
   vk::allow_generic_fetch(R.properties.limits.maxVertexInputBindings > 16);
   if (vk::generic_fetch_enabled()) LOG("[generic-fetch] on");
+  prep::load_prepared_cache();
   activate_submission(0);
   for (Screen *s : {&R.tv, &R.drc})
     if (s->window) {
@@ -2259,6 +2287,7 @@ void save_renderer_caches() {
   destroy_gpu_timestamp_queries();
   // workers stop first: queued jobs are dropped, running ones end and are saved with the rest
   async::shutdown();
+  report_prepared();
   vk::collect_spirv(R.frame);
   collect_pipelines();
   vk::save_shader_cache();

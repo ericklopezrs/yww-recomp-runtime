@@ -900,19 +900,17 @@ bool redrawn_every_frame(const std::array<Surface*, 8>& colors, Surface* depth, 
   note(depth);
   return all;
 }
+// The layouts of one pipeline (into p) and everything vkCreateGraphicsPipelines reads (into the job).
+// The game (pipeline()) and the preparation before playing (preparation_job) both build through here.
+std::shared_ptr<PipelineJob> build_pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+                                            LatteFetchShader *fs, VkPrimitiveTopology topology,
+                                            const std::array<Surface *, 8> &colors, Surface *depth,
+                                            Pipeline &p, double &modulesMs);
 Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
                    LatteFetchShader *fs, VkPrimitiveTopology topology,
                    const std::array<Surface *, 8> &colors, Surface *depth, bool mayDefer) {
   if(preparation_stats_enabled())++R.cpuPreparation.pipelineLookups;
   const PipelineKey key = pipeline_key(r, vs, ps, fs, topology, colors, depth);
-  std::array<VkFormat, 8> formats{};
-  uint32_t ncolor = 0;
-  for (int i = 0; i < 8; i++) {
-    formats[i] = colors[i] ? colors[i]->fmt.pixel : VK_FORMAT_UNDEFINED;
-    if (colors[i])
-      ncolor = i + 1;
-  }
-  VkFormat df = depth ? depth->fmt.pixel : VK_FORMAT_UNDEFINED;
   if (lastPipelineLookup.device != R.device || pipelines.empty()) {
     lastPipelineLookup = {};
     pipelineLookaside = {};
@@ -938,6 +936,57 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     return remember(settle(it->second, mayDefer));
   stime::PipelineTimer timing{R.frame, vs->key, ps ? ps->key : 0, vs->pipelineId};
   Pipeline p;
+  double modulesMs = 0;
+  const auto job = build_pipeline(r, vs, ps, fs, topology, colors, depth, p, modulesMs);
+  timing.modules = modulesMs;
+  PipelineJob& J = *job;
+  if (precord::enabled()) record_pipeline(J);
+  // Compiled before playing: built at once, and the game's own cache is left as it is.
+  if (R.preparedCache && R.pipelineCacheControl) {
+    J.cache = R.preparedCache;
+    if (J.probe()) {
+      ++R.preparedHits;
+      p.pipeline = J.result == VK_SUCCESS ? J.pipeline : VK_NULL_HANDLE;
+      return remember(pipelines.emplace(key, p).first->second);
+    }
+    ++R.preparedMisses;
+    J.cache = R.pipelineCache;
+  }
+  bool deferred = false;
+  if (!mayDefer)
+    J.run();
+  else if (R.pipelineCacheControl && J.probe())
+    ++async::counters.probeHits;
+  else
+    deferred = true;
+  if (deferred) {
+    p.job = job;
+    async::submit(job);
+    Pipeline& stored = pipelines.emplace(key, p).first->second;
+    pendingPipelines.push_back(&stored);
+    return remember(stored);
+  }
+  timing.create = J.createMs;
+  timing.createCpu = J.createCpuMs;
+  // out of memory or a lost device: fatal, as before
+  if (J.result == VK_ERROR_OUT_OF_HOST_MEMORY || J.result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+      J.result == VK_ERROR_DEVICE_LOST)
+    vk_check(J.result, "graphics pipeline");
+  take_result(p, J);
+  return remember(pipelines.emplace(key, p).first->second);
+}
+std::shared_ptr<PipelineJob> build_pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+                                            LatteFetchShader *fs, VkPrimitiveTopology topology,
+                                            const std::array<Surface *, 8> &colors, Surface *depth,
+                                            Pipeline &p, double &modulesMs) {
+  std::array<VkFormat, 8> formats{};
+  uint32_t ncolor = 0;
+  for (int i = 0; i < 8; i++) {
+    formats[i] = colors[i] ? colors[i]->fmt.pixel : VK_FORMAT_UNDEFINED;
+    if (colors[i])
+      ncolor = i + 1;
+  }
+  VkFormat df = depth ? depth->fmt.pixel : VK_FORMAT_UNDEFINED;
   const auto job = std::make_shared<PipelineJob>();
   PipelineJob& J = *job;
   J.formats = formats;
@@ -1006,7 +1055,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     stages[i].module = modules[i];
     stages[i].pName = "main";
   }
-  timing.modules = stime::wall_ms(modulesStart, stime::now());
+  modulesMs = stime::wall_ms(modulesStart, stime::now());
   auto& bindings = J.bindings;
   auto& attributes = J.attributes;
   p.trimFetch = fs;
@@ -1260,29 +1309,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   J.ps = ps;
   J.layout = p.layout;
   J.stageCount = stageCount;
-  if (precord::enabled()) record_pipeline(J);
-  bool deferred = false;
-  if (!mayDefer)
-    J.run();
-  else if (R.pipelineCacheControl && J.probe())
-    ++async::counters.probeHits;
-  else
-    deferred = true;
-  if (deferred) {
-    p.job = job;
-    async::submit(job);
-    Pipeline& stored = pipelines.emplace(key, p).first->second;
-    pendingPipelines.push_back(&stored);
-    return remember(stored);
-  }
-  timing.create = J.createMs;
-  timing.createCpu = J.createCpuMs;
-  // out of memory or a lost device: fatal, as before
-  if (J.result == VK_ERROR_OUT_OF_HOST_MEMORY || J.result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
-      J.result == VK_ERROR_DEVICE_LOST)
-    vk_check(J.result, "graphics pipeline");
-  take_result(p, J);
-  return remember(pipelines.emplace(key, p).first->second);
+  return job;
 }
 struct SamplerMemo {
   VkDevice device = VK_NULL_HANDLE;
@@ -2309,6 +2336,58 @@ void trace_stream_out_vertex(uint64_t frame, uint64_t sequence, uint64_t drawId,
       newest->stride, newest->vs, newest->mask, (unsigned long long)(hi - lo));
 }
 } // namespace
+void report_prepared() {
+  static uint64_t reported = 0;
+  const uint64_t total = R.preparedHits + R.preparedMisses;
+  if (!R.preparedCache || total == reported) return;
+  reported = total;
+  LOG("[prepared] %llu of %llu new pipelines came from the prepared cache (%.1f%%)",
+      (unsigned long long)R.preparedHits, (unsigned long long)total, 100.0 * double(R.preparedHits) / double(total));
+}
+namespace {
+// One vkCreateGraphicsPipelines for the preparation: the pipeline and its layouts are thrown away,
+// what the compile put in the cache stays.
+struct OneOffPipeline : PreparationJob {
+  std::shared_ptr<PipelineJob> job;
+  Pipeline layouts;
+  bool probeOnly = false;
+  void run() override {
+    if (cancel && cancel->load()) {
+      job->destroy_modules();
+      release();
+      return;
+    }
+    const uint64_t start = rprof::now_ns();
+    if (probeOnly) {
+      result = job->create(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+      job->destroy_modules();
+    } else {
+      job->run();
+      result = job->result;
+    }
+    ms = double(rprof::now_ns() - start) / 1e6;
+    if (result == VK_SUCCESS) vkDestroyPipeline(job->device, job->pipeline, nullptr);
+    release();
+  }
+  void release() {
+    vkDestroyPipelineLayout(job->device, layouts.layout, nullptr);
+    for (auto set : layouts.sets)
+      if (set) vkDestroyDescriptorSetLayout(job->device, set, nullptr);
+    layouts = {};
+  }
+};
+}  // namespace
+std::shared_ptr<PreparationJob> preparation_job(const uint32_t* r, vk::Shader* vs, vk::Shader* ps,
+                                                LatteFetchShader* fs, VkPrimitiveTopology topology,
+                                                const std::array<Surface*, 8>& colors, Surface* depth,
+                                                VkPipelineCache cache, bool probeOnly) {
+  auto one = std::make_shared<OneOffPipeline>();
+  double modulesMs = 0;
+  one->job = build_pipeline(r, vs, ps, fs, topology, colors, depth, one->layouts, modulesMs);
+  one->job->cache = cache;
+  one->probeOnly = probeOnly;
+  return one;
+}
 void reset_feedback_images() { reset_feedback_scratch(); }
 UploadSlice vertex_window_smoke_snapshot(uint32_t binding,uint32_t address,
     uint32_t reservation,uint32_t windowOffset,uint32_t windowLength,
@@ -2352,6 +2431,7 @@ bool hold_async_frame() {
   if (asyncFrame.draws < kQuietDraws) asyncFrame.lastQuiet = R.frame;
   asyncFrame.draws = 0;
   asyncFrame.submittedAt[R.frame % kJobWindow] = async::submitted();
+  if (R.frame % 1800 == 0) report_prepared();
   asyncFrame.waitLeftNs = wait_budget_ns();
   // end_frame() runs next with R.frame already advanced
   asyncFrame.skippedBefore = (R.frame + 1) % 120 ? skipped : 0;

@@ -340,6 +340,21 @@ roughly 4,124 calls per frame in the saved scene while retaining fresh byte chec
 State memo differential QA passed 100,000 cases with UBSan. ASan could not run:
 a process sample showed a runtime initializer deadlock before `main`.
 
+## Preparing pipelines before playing (optional)
+
+`wwhd --prepare-shaders --game <dir>` builds, from the game's own files, pipelines the game is likely
+to ask for (`gfx/vulkan/prepare.h`): every material's programs (`plan.cpp`) plus all programs no
+material can name. They go into a `VkPipelineCache` of their own in
+`<config>/shadercache/prepared/` (`--out`, or `WWHD_VK_PREPARED`), which the game only reads. Its
+shader and pipeline caches, and their limits, are untouched; without that folder nothing changes.
+Ctrl+C saves and the same command goes on from there. `--sample <n>` prepares about n of them and
+extrapolates time and size; `--verify` asks the driver, in a new process, whether prepared ones still
+need compiling.
+
+The game uses them when `WWHD_VK_ASYNC_SHADERS=1` and `WWHD_VK_GENERIC_FETCH=1` (Vulkan 1.3) and logs
+`[prepared] N of M new pipelines came from the prepared cache`. A driver update empties them. The
+folder holds data derived from the game: it stays on the player's machine, outside any repository.
+
 ## Guest buffer cache
 
 The guest buffer cache replaces the per-draw copies of guest vertex arrays, index arrays and uniform

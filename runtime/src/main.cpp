@@ -41,6 +41,7 @@ namespace interp { void set_mode(int); }
 
 #ifdef WWHD_HAS_VULKAN
 namespace gfxvk { int renderer_smoke_test(); }
+#include "gfx/vulkan/prepare.h"
 #endif
 #ifdef WWHD_HAS_METAL
 int gfx_headstart_warm();  // gfx/shader_headstart.mm
@@ -285,6 +286,8 @@ int main(int argc, char** argv) {
     bool warm_shaders = false;
 #ifdef WWHD_HAS_VULKAN
     bool renderer_smoke = false;
+    bool prepare_shaders = false;
+    gfxvk::prep::Options prepare;
 #endif
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--game") && i + 1 < argc) config::game_dir = argv[++i];
@@ -293,6 +296,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--warm-shaders")) warm_shaders = true;
 #ifdef WWHD_HAS_VULKAN
         else if (!strcmp(argv[i], "--renderer-smoke")) renderer_smoke = true;
+        else if (!strcmp(argv[i], "--prepare-shaders")) prepare_shaders = true;
+        else if (!strcmp(argv[i], "--verify")) prepare.verify = true;
+        else if (!strcmp(argv[i], "--out") && i + 1 < argc) prepare.out = argv[++i];
+        else if (!strcmp(argv[i], "--sample") && i + 1 < argc) prepare.sample = strtoull(argv[++i], nullptr, 10);
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) prepare.threads = atoi(argv[++i]);
 #endif
     }
     install_crash_handler();
@@ -326,6 +334,25 @@ int main(int argc, char** argv) {
             result = gfxvk::renderer_smoke_test();
         });
         return result;
+    }
+    if (prepare_shaders) {
+        // shaders and pipelines from the game files, before playing (gfx/vulkan/prepare.h)
+        prepare.game = config::game_dir;
+        gfxvk::prep::set_environment(prepare);
+        int result = 1;
+        host::with_autorelease_pool([&] {
+            render::g_backend = &render::vulkan_backend();
+            try {
+                mem::init();
+                render::g_backend->init();
+            } catch (const std::exception& e) {
+                fprintf(stderr, "[prepare] Vulkan could not start: %s\n", e.what());
+                return;
+            }
+            result = gfxvk::prep::run(prepare);
+        });
+        fflush(stdout);
+        std::_Exit(result);  // like the game: no teardown of the window system and the driver
     }
 #endif
     mods::cemu::set_vulkan(render::requested()==render::Api::Vulkan);

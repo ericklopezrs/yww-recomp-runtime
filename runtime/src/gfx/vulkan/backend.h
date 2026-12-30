@@ -8,16 +8,21 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include "formats.h"
 #include "api.h"
 #include "buffer_cache_core.h"
+#include "work_queue.h"
 namespace gfxvk {
 struct Buffer { VkBuffer buffer=VK_NULL_HANDLE; VkDeviceMemory memory=VK_NULL_HANDLE; void* mapped=nullptr; VkDeviceSize size=0;
                 VkMemoryPropertyFlags properties=0; /* of the memory type create_buffer chose */ };
 struct UploadSlice { VkBuffer buffer=VK_NULL_HANDLE; VkDeviceSize offset=0,size=0; void* mapped=nullptr; };
 struct CachedGuestLayout;
+}
+struct LatteFetchShader;
+namespace gfxvk {
 void dump_scan_image(const char* path);  // the TV picture as it stands (frame_capture.cpp)
 struct Surface {
  VkImage image=VK_NULL_HANDLE; VkDeviceMemory memory=VK_NULL_HANDLE; VkImageView view=VK_NULL_HANDLE;
@@ -86,6 +91,8 @@ struct Renderer {
   uint64_t submissions=0,unavailable=0,zeroIntervals=0;
  } gpuTimestampStats;
  VkPipelineCache pipelineCache=VK_NULL_HANDLE;
+ // Pipelines compiled before playing (prepare.cpp): only read, never saved by the game.
+ VkPipelineCache preparedCache=VK_NULL_HANDLE; uint64_t preparedHits=0,preparedMisses=0;
  bool pipelineCacheDirty=false;
  uint64_t pipelineCacheChangedFrame=0;
  VkCommandPool commandPool=VK_NULL_HANDLE; VkCommandBuffer cmd=VK_NULL_HANDLE; VkFence fence=VK_NULL_HANDLE;
@@ -158,6 +165,19 @@ struct Renderer {
 extern Renderer R;
 // Render-thread checkpoint; failures leave the cache dirty for a later retry.
 void save_pipeline_cache();
+// A pipeline cache file in the game's own format. load: an empty cache when there is no usable file
+// (bytes = 0); VK_NULL_HANDLE when none can be created.
+VkPipelineCache load_pipeline_cache_file(const std::string& path,size_t maxBytes,size_t& bytes);
+bool write_pipeline_cache_file(VkPipelineCache cache,const std::string& path,size_t maxBytes,size_t& bytes,std::string& error);
+void report_prepared();  // how many of the new pipelines the prepared cache had
+// A pipeline built only for what it leaves in a cache (draw.cpp, for prepare.cpp).
+struct PreparationJob : Job {
+ VkResult result=VK_ERROR_UNKNOWN; double ms=0; const std::atomic<bool>* cancel=nullptr;
+};
+namespace vk { struct Shader; }
+std::shared_ptr<PreparationJob> preparation_job(const uint32_t* regs,vk::Shader* vs,vk::Shader* ps,
+    LatteFetchShader* fetch,VkPrimitiveTopology topology,const std::array<Surface*,8>& colors,Surface* depth,
+    VkPipelineCache cache,bool probeOnly);
 // Only guest GX2Flush uses this asynchronous path. flush() remains a drain for
 // readbacks and renderer tools; final presentation also waits synchronously.
 void flush_async();

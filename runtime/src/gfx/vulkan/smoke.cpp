@@ -1,5 +1,7 @@
 // No game assets: assertions inspect data returned by the actual Vulkan device.
 #include "backend.h"
+#include "api.h"
+#include "async_shaders.h"
 #include "buffer_cache.h"
 #include "render_prof.h"
 #include "write_watch.h"
@@ -18,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <thread>
 #include <zlib.h>
 #include <stdexcept>
 #include <string>
@@ -26,6 +29,7 @@ extern "C" void imp_gx2_GX2RCreateSurfaceUserMemory(Cpu*);
 extern "C" void imp_gx2_GX2SetColorBuffer(Cpu*);
 extern "C" void imp_gx2_GX2CopyColorBufferToScanBuffer(Cpu*);
 
+extern "C" uint64_t g_shader_state_gen;  // gx2_core.cpp
 namespace gfxvk {
 extern uint64_t g_stat_full_checks, g_stat_uploads;
 void request_tv_dump(const std::string&,int);
@@ -523,6 +527,180 @@ void texture_layout_check() {
  check(0x400,read(0x400),"unchanged memory kept the picture of the previous swizzle");
  fprintf(stderr,"[renderer smoke] texture at a reused address follows its descriptor's tiling\n");
 }
+// A geometry shader through draw(), from Latte microcode written here. Each triangle of the draw gives a
+// rectangle: its first vertex is one corner, its second the opposite corner and its third the colour, so
+// every vertex of the primitive has to arrive in its place. Depth and w come from a second ring parameter.
+// The looped form builds the strips as the game's loops do: a register added to the ring offsets, a check
+// that there is room, and a cut between two rectangles of half the height.
+namespace gs_smoke {
+struct Program {
+ std::vector<uint32_t> cf,body;  // clauses follow the control flow, in 64 bit words from kBody
+ static constexpr uint32_t kBody=64;
+ uint32_t here() const { return kBody+uint32_t(body.size()/2); }
+ void flow(uint32_t op,uint32_t word0=0,uint32_t rest=0) { cf.insert(cf.end(),{word0,(1u<<31)|(op<<23)|rest}); }
+ void done() { flow(0,0,1u<<21); }
+ // type 0 pixel, 1 position, 2 parameter; the last of its type is EXPORT_DONE
+ void output(uint32_t type,uint32_t base,uint32_t gpr) { flow(0x28,base|(type<<13)|(gpr<<15),0x688); }
+ // four words to the ring, at base words plus (index register).x * 4
+ void ring(uint32_t base,uint32_t gpr,int index=-1) {
+  flow(0x26,base|(index>=0?1u<<13:0u)|(gpr<<15)|(index>=0?uint32_t(index)<<23:0u)|(3u<<30),0xF000);
+ }
+ struct Fetch { uint32_t gpr,from,channel,offset; };
+ void fetch(std::initializer_list<Fetch> reads,uint32_t clause=1) {  // 2 in a copy program
+  if(body.size()%4)body.insert(body.end(),2,0u);
+  flow(clause,here(),uint32_t(reads.size()-1)<<10);
+  for(const auto& f:reads)
+   body.insert(body.end(),{(2u<<5)|(0x9Fu<<8)|(f.from<<16)|(f.channel<<24)|(15u<<26),f.gpr|0xD1000u|(1u<<21),f.offset|(1u<<19),0u});
+ }
+ struct Source { uint32_t select,channel; };
+ struct Op { uint32_t op,gpr,channel;Source a,b={248,0};bool write=true; };
+ // one clause; every operation is a group of its own, with its literal (source 253)
+ void alu(std::initializer_list<std::pair<Op,uint32_t>> ops,uint32_t type=8) {
+  const uint32_t start=here();
+  for(const auto& [o,literal]:ops) {
+   body.insert(body.end(),{o.a.select|(o.a.channel<<10)|(o.b.select<<13)|(o.b.channel<<23)|(1u<<31),
+                           (o.write?1u<<4:0u)|(o.op<<7)|(o.gpr<<21)|(o.channel<<29)});
+   if(o.a.select==253||o.b.select==253)body.insert(body.end(),{literal,0u});
+  }
+  cf.insert(cf.end(),{start,(1u<<31)|(type<<26)|(1u<<29)|((here()-start-1)<<18)});
+ }
+ uint32_t place(uint32_t& bytes) const {
+  require(cf.size()/2<=kBody,"geometry smoke program too long");
+  std::vector<uint32_t> words(kBody*2,0);std::copy(cf.begin(),cf.end(),words.begin());
+  words.insert(words.end(),body.begin(),body.end());
+  bytes=uint32_t(words.size()*4);const uint32_t at=mem::host_alloc(bytes,256);
+  memcpy(mem::ptr(at),words.data(),bytes);return at;  // little endian, as shader code is
+ }
+};
+constexpr uint32_t kAdd=0,kMov=0x19,kMul=1,kAddInt=0x34,kKillGeUint=0x41,kPredGtInt=0x43,kLiteral=253;
+uint32_t bits(float v) { uint32_t u;memcpy(&u,&v,4);return u; }
+// R1 (the attribute) and a constant to the ring
+Program export_shader() {
+ Program p;p.flow(0x13);
+ p.alu({{{kMov,2,0,{kLiteral,0}},bits(0.25f)},{{kMov,2,1,{kLiteral,0}},bits(1.0f)},
+        {{kMov,2,2,{248,0}},0},{{kMov,2,3,{248,0}},0}});
+ p.ring(0,1);p.ring(4,2);p.done();return p;
+}
+Program geometry_shader(bool loop) {
+ Program p;
+ // R3, R4, R5: the attribute of the three vertices; R6: the constant, from the last
+ p.fetch({{3,0,0,0},{4,0,1,0},{5,0,3,0},{6,0,3,16}});
+ const auto corner=[&](uint32_t x,uint32_t y) {  // R7: position
+  p.alu({{{kMov,7,0,{x,0}},0},{{kMov,7,1,{y,1}},0},{{kMov,7,2,{6,0}},0},{{kMov,7,3,{6,1}},0}});
+ };
+ if(!loop) {
+  const uint32_t corners[4][2]={{3,3},{4,3},{3,4},{4,4}};
+  for(uint32_t i=0;i<4;++i) {corner(corners[i][0],corners[i][1]);p.ring(i*8,7);p.ring(i*8+4,5);p.flow(0x15);}
+  p.done();return p;
+ }
+ // R8.x ring position, R8.y rounds left, R4.y/R3.y the strip's top and bottom. Two strips: the lower and the
+ // upper quarter of the height, as y = -1..-0.5 and 0.5..1
+ p.flow(0x17);
+ p.alu({{{kMov,8,0,{248,0}},0},{{kMov,8,1,{kLiteral,0}},2},{{kMov,3,1,{kLiteral,0}},bits(-1.0f)},
+        {{kMov,4,1,{kLiteral,0}},bits(-0.5f)}});
+ const uint32_t start=uint32_t(p.cf.size()/2);
+ p.flow(6);
+ p.alu({{{kPredGtInt,0,0,{8,1},{248,0},false},0}},14);  // leaves the loop
+ const uint32_t corners[4][2]={{3,3},{4,3},{3,4},{4,4}};
+ for(const auto& c:corners) {
+  corner(c[0],c[1]);p.ring(0,7,8);p.ring(4,5,8);
+  p.alu({{{kKillGeUint,0,0,{8,0},{kLiteral,0},false},16},{{kAddInt,8,0,{8,0},{kLiteral,0}},2}});
+  p.flow(0x15);
+ }
+ p.flow(0x17);
+ p.alu({{{kAddInt,8,1,{8,1},{kLiteral,0}},uint32_t(-1)},{{kAdd,3,1,{3,1},{kLiteral,0}},bits(1.5f)},
+        {{kAdd,4,1,{4,1},{kLiteral,0}},bits(1.5f)}});
+ const uint32_t end=uint32_t(p.cf.size()/2);
+ p.flow(5,start+1);p.cf[start*2]=end+1;
+ p.done();return p;
+}
+Program copy_shader() {
+ Program p;p.fetch({{1,0,0,0},{2,0,0,16}},2);p.output(1,60,1);p.output(2,0,2);p.done();return p;
+}
+Program pixel_shader() { Program p;p.output(0,0,0);p.done();return p; }
+}
+void geometry_shader_check() {
+ using namespace gs_smoke;
+ const uint32_t w=64,h=64;
+ std::vector<uint32_t> regs(0x10000,0);
+ const auto program=[&](const Program& p,uint32_t start) {uint32_t bytes;const uint32_t at=p.place(bytes);regs[start]=at>>8;regs[start+1]=bytes>>3;};
+ program(export_shader(),mmSQ_PGM_START_ES);program(copy_shader(),mmSQ_PGM_START_VS);program(pixel_shader(),mmSQ_PGM_START_PS);
+ const uint32_t fetch=mem::host_alloc(32,256);
+ const uint32_t fetchWords[]={0x57574653,1,0,0,3u<<24,0,0x813,0x00010203};  // location 0, float32 x4
+ for(uint32_t i=0;i<std::size(fetchWords);++i)st32(fetch+4*i,fetchWords[i]);
+ regs[mmSQ_PGM_START_FS]=fetch>>8;regs[mmSQ_PGM_START_FS+1]=4;
+ // two triangles, the left half red and the right half green; and with indices, the right one first
+ const float vertices[6][4]={{-1,-1,0,1},{0,1,0,1},{1,0,0,1},{0,-1,0,1},{1,1,0,1},{0,1,0,1}};
+ const uint32_t data=mem::host_alloc(sizeof vertices,256),indices=mem::host_alloc(12,256);
+ for(uint32_t i=0;i<24;++i)st32(data+4*i,bits(vertices[i/4][i%4]));
+ for(uint32_t i=0;i<6;++i)st16(indices+2*i,uint16_t((i+3)%6));
+ const uint32_t attribute=mmSQ_VTX_ATTRIBUTE_BLOCK_START;
+ regs[attribute]=data;regs[attribute+1]=sizeof vertices-1;regs[attribute+2]=16u<<11;regs[attribute+6]=0xC0000000;
+ for(uint32_t i=0;i<32;++i)regs[mmSQ_VTX_SEMANTIC_0+i]=i?0xFF:0;
+ regs[Latte::REGADDR::VGT_GS_MODE]=0x1B;regs[mmVGT_GS_OUT_PRIM_TYPE]=2;
+ regs[mmSQ_ESGS_RING_ITEMSIZE]=8;regs[mmSQ_GS_VERT_ITEMSIZE]=8;
+ regs[mmSPI_VS_OUT_ID_0]=0xFFFFFF03;regs[mmSPI_PS_IN_CONTROL_0]=1|(1u<<28);regs[mmSPI_PS_INPUT_CNTL_0]=3;
+ regs[mmCB_SHADER_MASK]=0xF;regs[Latte::REGADDR::CB_TARGET_MASK]=0xF;regs[Latte::REGADDR::CB_COLOR_CONTROL]=0xCCu<<16;
+ regs[Latte::REGADDR::PA_CL_VTE_CNTL]=0x43F;
+ regs[Latte::REGADDR::PA_CL_VPORT_XSCALE]=bits(w/2.f);regs[Latte::REGADDR::PA_CL_VPORT_XOFFSET]=bits(w/2.f);
+ regs[Latte::REGADDR::PA_CL_VPORT_YSCALE]=bits(h/-2.f);regs[Latte::REGADDR::PA_CL_VPORT_YOFFSET]=bits(h/2.f);
+ regs[Latte::REGADDR::PA_CL_VPORT_ZSCALE]=bits(0.5f);regs[Latte::REGADDR::PA_CL_VPORT_ZOFFSET]=bits(0.5f);
+ regs[Latte::REGADDR::PA_SC_GENERIC_SCISSOR_BR]=w|(h<<16);
+ const uint32_t size=(w/8-1)|((w*h/64-1)<<10);
+ const uint32_t colorAddr=mem::host_alloc(w*h*4,2048),depthAddr=mem::host_alloc(w*h*4,2048);
+ regs[mmCB_COLOR0_BASE]=colorAddr;regs[mmCB_COLOR0_SIZE]=size;regs[mmCB_COLOR0_INFO]=(0x1Au<<2)|(4u<<8);
+ regs[mmCB_COLOR0_TILE]=w;regs[mmCB_COLOR0_FRAG]=h;
+ regs[mmDB_DEPTH_BASE]=depthAddr;regs[mmDB_DEPTH_SIZE]=size;regs[mmDB_DEPTH_INFO]=6|(4u<<15);regs[mmDB_HTILE_DATA_BASE]=(w<<16)|h;
+ uint32_t slice=0;
+ Surface* color=color_target(regs.data(),0,&slice);Surface* depth=depth_target(regs.data(),&slice);
+ require(color&&depth,"geometry shader targets");
+ const float blue[4]={0,0,1,1};
+ const auto clear=[&] {
+  clear_image(*color,blue);
+  transition_image(depth,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+  VkClearDepthStencilValue v{1,0};VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,1};
+  vkCmdClearDepthStencilImage(command_buffer(),depth->image,depth->layout,&v,1,&range);mark_gpu_written(depth);
+ };
+ // what a pixel holds: whether a rectangle covers it, and its colour and depth then
+ const auto right=[&](bool strips,bool colors,bool depths) {
+  const auto rgba=read_image(*color,VK_IMAGE_ASPECT_COLOR_BIT,4),z=read_image(*depth,VK_IMAGE_ASPECT_DEPTH_BIT,4);
+  for(uint32_t y=0;y<h;++y)for(uint32_t x=0;x<w;++x) {
+   const size_t at=(size_t(y)*w+x)*4;const bool covered=!strips||y<h/4||y>=h*3/4;
+   const uint8_t want[4]={uint8_t(covered&&colors&&x<w/2?255:0),uint8_t(covered&&colors&&x>=w/2?255:0),uint8_t(covered&&colors?0:255),255};
+   float value;memcpy(&value,z.data()+at,4);
+   if(memcmp(rgba.data()+at,want,4)||value!=(covered&&depths?0.625f:1.0f))return false;
+  }
+  return true;
+ };
+ const auto submit=[&](bool indexed) {draw(regs.data(),4,6,4,indexed?indices:0,0,1);++g_shader_state_gen;};
+ if(!R.enabledFeatures.geometryShader) {
+  program(geometry_shader(false),mmSQ_PGM_START_GS);regs[mmSQ_GSVS_RING_ITEMSIZE]=32;
+  clear();submit(false);end_encoder();
+  require(right(false,false,false),"a draw with a geometry shader was not skipped");
+  fprintf(stderr,"[renderer smoke] draws with a geometry shader are skipped without the feature (%s)\n",R.geometryShaderOff);return;
+ }
+ for(const bool loop:{false,true}) {
+  program(geometry_shader(loop),mmSQ_PGM_START_GS);regs[mmSQ_GSVS_RING_ITEMSIZE]=loop?64:32;
+  for(const bool shadow:{false,true}) {
+   regs[Latte::REGADDR::CB_TARGET_MASK]=shadow?0:0xF;
+   regs[Latte::REGADDR::DB_DEPTH_CONTROL]=shadow?2u|4u|(3u<<4):0;
+   for(const bool indexed:{false,true}) {
+    // With asynchronous shaders a target drawn every frame may lack a draw while it compiles, never for good
+    bool done=false;
+    for(int attempt=0;attempt<300&&!done;++attempt) {
+     clear();++R.frame;submit(indexed);end_encoder();
+     done=right(loop,!shadow,shadow);
+     if(!done) {
+      require(async::enabled(),loop?"a geometry shader with a loop drew something else":"a geometry shader drew something else");
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+     }
+    }
+    require(done,"a geometry shader was never drawn");
+   }
+  }
+ }
+ fprintf(stderr,"[renderer smoke] geometry shader: three vertices per primitive, loop, cut, indices, colour and depth only\n");
+}
 void triangle(Surface& s) {
  struct Resources {
   VkShaderModule vs=VK_NULL_HANDLE,ps=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkPipeline pipeline=VK_NULL_HANDLE;
@@ -837,7 +1015,7 @@ int renderer_smoke_test() {
    for(size_t i=0;i<stencils.size();++i){float value;memcpy(&value,depths.data()+i*4,4);require(value==0.25f&&stencils[i]==0xa5,"depth/stencil clear differs");}
    fprintf(stderr,"[renderer smoke] depth/stencil upload and clear passed\n");
    depth_copy_check();
-   volume_target_check(); depth_alias_check(); depth_only_read_check(0x1A); depth_only_read_check(0x19); texture_layout_check();
+   volume_target_check(); depth_alias_check(); depth_only_read_check(0x1A); depth_only_read_check(0x19); texture_layout_check(); geometry_shader_check();
    Image rendered(64,64,0x1a);dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
    if(R.tv.scan)destroy_surface_image(R.tv.scan.get());R.tv.scan=std::make_unique<Surface>();auto& scan=*R.tv.scan;scan.width=64;scan.height=64;scan.format=0x1a;scan.fmt=format_info(scan.format,false);create_surface_image(&scan,false);resample(&rendered.s,&scan,1);mark_gpu_written(&scan);
    auto capturePath=std::filesystem::temp_directory_path()/("wwhd-vulkan-smoke-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".png");

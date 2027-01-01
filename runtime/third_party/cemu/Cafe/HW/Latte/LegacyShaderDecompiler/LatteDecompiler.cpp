@@ -160,12 +160,13 @@ bool LatteDecompiler_ParseCFInstruction(LatteDecompilerShaderContext* shaderCont
 			cfInstruction.memWriteArraySize = (cfWord1 >> 0) & 0xFFF;
 			cfInstruction.memWriteCompMask = (cfWord1 >> 12) & 0xF;
 			cfInstruction.memWriteElemSize = ((cfWord0 >> 30) & 0x3);
+			cfInstruction.exportType = (cfWord0 >> 13) & 0x3; // WWHD: 1 if a register is added to the offset
 			cfInstruction.exportBurstCount = (cfWord1 >> 17) & 0xF;
 			// set export source GPR and type
 			cfInstruction.exportSourceGPR = (cfWord0 >> 15) & 0x7F;
 			return true;
 		}
-		else if (cf_inst23_7 == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cf_inst23_7 == GPU7_CF_INST_EMIT_VERTEX || cf_inst23_7 == GPU7_CF_INST_EMIT_CUT_VERTEX || cf_inst23_7 == GPU7_CF_INST_CUT_VERTEX)
 		{
 			// this CF instruction is only available when the geometry shader stage is active
 			LatteDecompilerCFInstruction& cfInstruction = instructionList.emplace_back();
@@ -359,6 +360,7 @@ bool LatteDecompiler_IsALUTransInstruction(bool isOP3, uint32 opcode)
 		opcode == ALU_OP2_INST_PRED_SETGT_INT ||
 		opcode == ALU_OP2_INST_PRED_SETGE_INT ||
 		opcode == ALU_OP2_INST_KILLE_INT ||
+		opcode == ALU_OP2_INST_KILLGE_UINT || // WWHD
 		opcode == ALU_OP2_INST_KILLGT_INT ||
 		opcode == ALU_OP2_INST_KILLNE_INT ||
 		opcode == ALU_OP2_INST_KILLGT ||
@@ -998,7 +1000,7 @@ void LatteDecompiler_ParseClauses(LatteDecompilerShaderContext* decompilerContex
 		{
 			// no sub-instructions
 		}
-		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX || cfInstruction.type == GPU7_CF_INST_EMIT_CUT_VERTEX || cfInstruction.type == GPU7_CF_INST_CUT_VERTEX)
 		{
 			// no sub-instructions
 		}
@@ -1151,6 +1153,8 @@ void LatteDecompiler_DecompileGeometryShader(uint64 shaderBaseHash, uint32* cont
 	else
 	{
 		shaderContext.parsedGSCopyShader = LatteGSCopyShaderParser_parse(gsCopyProgramData, gsCopyProgramSize);
+		if (!shaderContext.parsedGSCopyShader) // WWHD
+			shader->hasError = true;
 	}
 	for (sint32 i = 0; i < LATTE_NUM_MAX_TEX_UNITS; i++)
 	{
@@ -1159,6 +1163,8 @@ void LatteDecompiler_DecompileGeometryShader(uint64 shaderBaseHash, uint32* cont
 	}
 	// parse & compile
 	_LatteDecompiler_Process(&shaderContext, programData, programSize);
+	delete shaderContext.parsedGSCopyShader; // WWHD
+	shaderContext.parsedGSCopyShader = nullptr;
 	performanceMonitor.gpuTime_shaderCreate.endMeasuring();
 }
 

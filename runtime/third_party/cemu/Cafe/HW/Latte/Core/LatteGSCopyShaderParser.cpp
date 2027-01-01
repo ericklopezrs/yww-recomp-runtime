@@ -224,6 +224,8 @@ LatteParsedGSCopyShader* LatteGSCopyShaderParser_parse(uint8* programData, uint3
 			{
 				cemuLog_log(LogType::Force, "Copyshader: Unknown 23_7 clause 0x{:x} found", cf_inst23_7);
 				cemu_assert_debug(false);
+				delete shaderContext; // WWHD: no shader rather than one without these reads
+				return nullptr;
 			}
 			if( isEndOfProgram )
 			{

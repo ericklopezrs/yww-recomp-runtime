@@ -1596,6 +1596,15 @@ void _emitALUOP2InstructionCode(LatteDecompilerShaderContext* shaderContext, Lat
 		else
 			cemu_assert_debug(false);
 	}
+	else if (aluInstruction->opcode == ALU_OP2_INST_KILLGE_UINT && shaderContext->shaderType == LatteConst::ShaderType::Geometry && !shaderContext->isSubroutine)
+	{
+		// WWHD: the check before a vertex in a loop: the shader ends once the ring has no room for it
+		src->add("if( ");
+		_emitOperandInputCode(shaderContext, aluInstruction, 0, LATTE_DECOMPILER_DTYPE_UNSIGNED_INT);
+		src->add(" >= ");
+		_emitOperandInputCode(shaderContext, aluInstruction, 1, LATTE_DECOMPILER_DTYPE_UNSIGNED_INT);
+		src->add(" ) return;" _CRLF);
+	}
 	else if( aluInstruction->opcode == ALU_OP2_INST_KILLE_INT ||
 		aluInstruction->opcode == ALU_OP2_INST_KILLNE_INT ||
 		aluInstruction->opcode == ALU_OP2_INST_KILLGT_INT)
@@ -2870,14 +2879,16 @@ void _emitGSReadInputVFetchCode(LatteDecompilerShaderContext* shaderContext, Lat
 
 	src->add(" = ");
 	_emitTypeConversionPrefix(shaderContext, LATTE_DECOMPILER_DTYPE_SIGNED_INT, shaderContext->typeTracker.defaultDataType);
-	src->add("(v2g[");
-	if (texInstruction->textureFetch.srcSel[0] >= 4)
-		cemu_assert_unimplemented();
-	if (texInstruction->textureFetch.srcSel[1] >= 4)
-		cemu_assert_unimplemented();
-	// todo: Index type
-	src->add("0");
-	src->addFmt("].passV2GParameter{}.", texInstruction->textureFetch.offset/16);
+	// WWHD: the source register holds the ring offset of one vertex of the primitive. Ours are started with
+	// that vertex's index instead (LatteDecompiler_emitGLSLShader), so any vertex can be read
+	src->add("(v2g[clamp(");
+	if (texInstruction->textureFetch.srcSel[0] >= 4 || (texInstruction->textureFetch.offset % 16) != 0 ||
+		texInstruction->textureFetch.offset / 16 >= shaderContext->shader->ringParameterCountFromPrevStage)
+		shaderContext->shader->hasError = true;
+	_emitTypeConversionPrefix(shaderContext, shaderContext->typeTracker.defaultDataType, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
+	src->addFmt("{}.{}", _getRegisterVarName(shaderContext, texInstruction->srcGpr), _getElementStrByIndex(texInstruction->textureFetch.srcSel[0] & 3));
+	_emitTypeConversionSuffix(shaderContext, shaderContext->typeTracker.defaultDataType, LATTE_DECOMPILER_DTYPE_SIGNED_INT);
+	src->addFmt(", 0, v2g.length() - 1)].passV2GParameter{}.", texInstruction->textureFetch.offset/16);
 
 
 	for(sint32 f=0; f<4; f++)
@@ -3301,6 +3312,12 @@ void _emitCFRingWriteCode(LatteDecompilerShaderContext* shaderContext, LatteDeco
 	uint32 bytesPerVertex = shaderContext->contextRegisters[mmSQ_GS_VERT_ITEMSIZE] * 4;
 	bytesPerVertex = std::max(bytesPerVertex, (uint32)1); // avoid division by zero
 	uint32 parameterOffset = ((cfInstruction->exportArrayBase * 4) % bytesPerVertex);
+	// WWHD: in a loop the geometry shader adds a register to the offset, the vertices emitted so far times their
+	// size. The write then belongs to the vertex being built, as every other one here
+	if (cfInstruction->exportType != 0 &&
+		(cfInstruction->exportType != 1 || shaderContext->shaderType != LatteConst::ShaderType::Geometry ||
+		 (cfInstruction->exportArrayBase + cfInstruction->exportBurstCount * 4) * 4 >= bytesPerVertex))
+		shaderContext->shader->hasError = true;
 	// for geometry shaders with streamout, MEM_RING_WRITE is used to pass the data to the copy shader, which then uses STREAM*_WRITE
 	if (shaderContext->shaderType == LatteConst::ShaderType::Geometry && shaderContext->analyzer.hasStreamoutEnable)
 	{
@@ -3385,15 +3402,18 @@ void _emitCFRingWriteCode(LatteDecompilerShaderContext* shaderContext, LatteDeco
 
 		for (uint32 burstIndex = 0; burstIndex < (cfInstruction->exportBurstCount + 1); burstIndex++)
 		{
-			uint32 parameterExportType = 0;
-			uint32 parameterExportBase = 0;
-			if (LatteGSCopyShaderParser_getExportTypeByOffset(shaderContext->parsedGSCopyShader, parameterOffset + burstIndex * (cfInstruction->memWriteElemSize+1)*4, &parameterExportType, &parameterExportBase) == false)
+			// WWHD: the copy shader can export one ring entry more than once (as position and as a parameter),
+			// and need not read all of them (an entry only used for streamout)
+			const uint32 ringOffset = parameterOffset + burstIndex * (cfInstruction->memWriteElemSize+1)*4;
+			const auto* copyShader = shaderContext->parsedGSCopyShader;
+			for (sint32 mappingIndex = 0; mappingIndex < copyShader->numParam; mappingIndex++)
 			{
-				cemu_assert_debug(false);
-				shaderContext->hasError = true;
-				return;
-			}
-
+			if (copyShader->paramMapping[mappingIndex].offset != ringOffset)
+				continue;
+			const uint32 parameterExportType = copyShader->paramMapping[mappingIndex].exportType;
+			const uint32 parameterExportBase = copyShader->paramMapping[mappingIndex].exportParam;
+			if (parameterExportBase == 0xFF)
+				continue; // fetched but not exported
 			if (parameterExportType == 1 && parameterExportBase == GPU7_DECOMPILER_CF_EXPORT_BASE_POSITION)
 			{
 				src->add("{" _CRLF);
@@ -3406,7 +3426,12 @@ void _emitCFRingWriteCode(LatteDecompilerShaderContext* shaderContext, LatteDeco
 				src->add("SET_POSITION(pos);" _CRLF);
 				src->add("}" _CRLF);
 			}
-			else if (parameterExportType == 2 && parameterExportBase < 16)
+			else if (parameterExportType == 1 && parameterExportBase == GPU7_DECOMPILER_CF_EXPORT_POINT_SIZE)
+			{
+				// WWHD: needs the analyzer to know; not seen so far
+				shaderContext->shader->hasError = true;
+			}
+			else if (parameterExportType == 2 && parameterExportBase < 32)
 			{
 				src->addFmt("passG2PParameter{}.", parameterExportBase);
 				_emitXYZWByMask(src, cfInstruction->memWriteCompMask);
@@ -3416,6 +3441,7 @@ void _emitCFRingWriteCode(LatteDecompilerShaderContext* shaderContext, LatteDeco
 			}
 			else
 				cemu_assert_debug(false);
+			}
 		}
 	}
 	else
@@ -3645,9 +3671,21 @@ void LatteDecompiler_emitClauseCode(LatteDecompilerShaderContext* shaderContext,
 	}
 	else if( cfInstruction->type == GPU7_CF_INST_MEM_RING_WRITE )
 	{
+		// WWHD: only the running branch writes
+		if (shaderContext->analyzer.modifiesPixelActiveState)
+			src->addFmt("if( {} == true ) {{" _CRLF, _getActiveMaskCVarName(shaderContext, cfInstruction->activeStackDepth + 1));
 		_emitCFRingWriteCode(shaderContext, cfInstruction);
+		if (shaderContext->analyzer.modifiesPixelActiveState)
+			src->add("}" _CRLF);
 	}
-	else if( cfInstruction->type == GPU7_CF_INST_EMIT_VERTEX )
+	else if (cfInstruction->type == GPU7_CF_INST_CUT_VERTEX)
+	{
+		// WWHD
+		if (shaderContext->analyzer.modifiesPixelActiveState)
+			src->addFmt("if( {} == true ) ", _getActiveMaskCVarName(shaderContext, cfInstruction->activeStackDepth + 1));
+		src->add("EndPrimitive();" _CRLF);
+	}
+	else if( cfInstruction->type == GPU7_CF_INST_EMIT_VERTEX || cfInstruction->type == GPU7_CF_INST_EMIT_CUT_VERTEX )
 	{
 		if( shaderContext->analyzer.modifiesPixelActiveState )
 			src->addFmt("if( {} == true ) {{" _CRLF, _getActiveMaskCVarName(shaderContext, cfInstruction->activeStackDepth + 1));
@@ -3656,6 +3694,8 @@ void LatteDecompiler_emitClauseCode(LatteDecompilerShaderContext* shaderContext,
 			src->add("gl_PointSize = uf_pointSize;" _CRLF);
 		// emit vertex
 		src->add("EmitVertex();" _CRLF);
+		if (cfInstruction->type == GPU7_CF_INST_EMIT_CUT_VERTEX) // WWHD
+			src->add("EndPrimitive();" _CRLF);
 		// increment transform feedback pointer
 		if (shaderContext->analyzer.useSSBOForStreamout)
 		{
@@ -4028,6 +4068,22 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 			for (sint32 i = 0; i < bufferGroup.attribCount; i++)
 				LatteDecompiler_emitAttributeImport(shaderContext, bufferGroup.attrib[i]);
 		}
+		}
+	}
+	else if (shader->shaderType == LatteConst::ShaderType::Geometry)
+	{
+		// WWHD: the GPU starts R0.xyw and R1.xyz with the ring offsets of the primitive's vertices and R0.z
+		// with the primitive id. Here the offsets are the vertices' indices (_emitGSReadInputVFetchCode)
+		const char* inputs[2] = { "ivec4(0, 1, gl_PrimitiveIDIn, 2)", "ivec4(3, 4, 5, 0)" };
+		for (sint32 i = 0; i < 2; i++)
+		{
+			if (shaderContext->analyzer.usesRelativeGPRRead == false && (shaderContext->analyzer.gprUseMask[0] & (1 << i)) == 0)
+				continue;
+			src->addFmt("{} = ", _getRegisterVarName(shaderContext, i));
+			_emitTypeConversionPrefix(shaderContext, LATTE_DECOMPILER_DTYPE_SIGNED_INT, shaderContext->typeTracker.defaultDataType);
+			src->add(inputs[i]);
+			_emitTypeConversionSuffix(shaderContext, LATTE_DECOMPILER_DTYPE_SIGNED_INT, shaderContext->typeTracker.defaultDataType);
+			src->add(";" _CRLF);
 		}
 	}
 	else if (shader->shaderType == LatteConst::ShaderType::Pixel)

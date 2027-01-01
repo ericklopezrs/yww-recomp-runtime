@@ -163,6 +163,7 @@ bool _isIntegerInstruction(const LatteDecompilerALUInstruction& aluInstruction)
 		case ALU_OP2_INST_PRED_SETGE_INT:
 		case ALU_OP2_INST_PRED_SETNE_INT:
 		case ALU_OP2_INST_KILLE_INT:
+		case ALU_OP2_INST_KILLGE_UINT: // WWHD
 		case ALU_OP2_INST_KILLGT_INT:
 		case ALU_OP2_INST_KILLNE_INT:
 		case ALU_OP2_INST_MOVA_FLOOR:
@@ -464,7 +465,7 @@ void LatteDecompiler_analyzeSubroutine(LatteDecompilerShaderContext* shaderConte
 		{
 			shaderContext->analyzer.modifiesPixelActiveState = true;
 		}
-		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX || cfInstruction.type == GPU7_CF_INST_EMIT_CUT_VERTEX || cfInstruction.type == GPU7_CF_INST_CUT_VERTEX)
 		{
 			// nothing to analyze
 		}
@@ -807,9 +808,10 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 				shaderContext->analyzer.gprUseMask[(cfInstruction.exportSourceGPR + i) / 8] |= (1 << ((cfInstruction.exportSourceGPR + i) % 8));
 			}
 		}
-		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX || cfInstruction.type == GPU7_CF_INST_EMIT_CUT_VERTEX || cfInstruction.type == GPU7_CF_INST_CUT_VERTEX)
 		{
-			shaderContext->analyzer.numEmitVertex++;
+			if (cfInstruction.type != GPU7_CF_INST_CUT_VERTEX)
+				shaderContext->analyzer.numEmitVertex++;
 		}
 		else if (cfInstruction.type == GPU7_CF_INST_CALL)
 		{
@@ -968,7 +970,7 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
         }
 	}
 	// for geometry shaders check the copy shader for stream writes
-	if (shader->shaderType == LatteConst::ShaderType::Geometry && shaderContext->parsedGSCopyShader->list_streamWrites.empty() == false)
+	if (shader->shaderType == LatteConst::ShaderType::Geometry && shaderContext->parsedGSCopyShader && shaderContext->parsedGSCopyShader->list_streamWrites.empty() == false)
 	{
 		shaderContext->analyzer.hasStreamoutWrite = true;
 		if (shaderContext->contextRegisters[mmVGT_STRMOUT_EN] != 0)
@@ -1160,7 +1162,7 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 			// no effect on stack depth
 			cfInstruction.activeStackDepth = cfCurrentStackDepth;
 		}
-		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX)
+		else if (cfInstruction.type == GPU7_CF_INST_EMIT_VERTEX || cfInstruction.type == GPU7_CF_INST_EMIT_CUT_VERTEX || cfInstruction.type == GPU7_CF_INST_CUT_VERTEX)
 		{
 			// no effect on stack depth
 			cfInstruction.activeStackDepth = cfCurrentStackDepth;

@@ -1,3 +1,4 @@
+#include <bit> // WWHD
 #pragma once
 
 namespace LatteDecompilerGLSL
@@ -335,29 +336,25 @@ namespace LatteDecompilerGLSL
 		// geometry shader input/output primitive info
 		if (decompilerContext->shaderType == LatteConst::ShaderType::Geometry)
 		{
-			auto drawPrimitiveMode = decompilerContext->contextRegistersNew->VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE();
+			// WWHD: every primitive Vulkan can feed to a geometry shader (draw.cpp, primitive_topology)
 			const char* gsInputPrimitive = "";
-			if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::POINTS)
-				gsInputPrimitive = "points";
-			else if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::TRIANGLES)
-				gsInputPrimitive = "triangles";
-			else if (drawPrimitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINE_STRIP)
-				gsInputPrimitive = "lines_adjacency";
-			else
+			switch (decompilerContext->contextRegisters[Latte::REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F)
 			{
-				debug_printf("drawPrimitiveMode %d\n", drawPrimitiveMode);
-				cemu_assert_debug(false);
+			case 0x01: gsInputPrimitive = "points"; break;
+			case 0x02: case 0x03: case 0x12: gsInputPrimitive = "lines"; break;
+			case 0x04: case 0x05: case 0x06: gsInputPrimitive = "triangles"; break;
+			case 0x0A: case 0x0B: gsInputPrimitive = "lines_adjacency"; break;
+			case 0x0C: case 0x0D: gsInputPrimitive = "triangles_adjacency"; break;
+			default:
+				decompilerContext->shader->hasError = true;
 			}
 			// note: The input primitive type is not stored with the geometry shader object (and registers). Therefore we have to rely on whatever primitive mode was set for the draw call.
 			src->addFmt("layout({}) in;" _CRLF, gsInputPrimitive);
 
 			uint32 gsOutPrimType = decompilerContext->contextRegisters[mmVGT_GS_OUT_PRIM_TYPE];
 			uint32 bytesPerVertex = decompilerContext->contextRegisters[mmSQ_GS_VERT_ITEMSIZE] * 4;
-			
-			uint32 maxVerticesInGS = ((decompilerContext->contextRegisters[mmSQ_GSVS_RING_ITEMSIZE] & 0x7FFF) * 4) / bytesPerVertex;
-
-			if (!decompilerContext->analyzer.hasLoops && decompilerContext->analyzer.numEmitVertex < maxVerticesInGS)
-				maxVerticesInGS = decompilerContext->analyzer.numEmitVertex;
+			if (bytesPerVertex == 0 || gsOutPrimType > 2) // WWHD
+				decompilerContext->shader->hasError = true;
 
 			src->add("layout (");
 			if (gsOutPrimType == 0)
@@ -370,7 +367,7 @@ namespace LatteDecompilerGLSL
 			{
 				cemu_assert_debug(false);
 			}
-			src->addFmt(", max_vertices={}) out;" _CRLF, (sint32)maxVerticesInGS);
+			src->add(") out;" _CRLF); // WWHD: max_vertices follows the outputs
 		}
 	}
 
@@ -490,12 +487,48 @@ namespace LatteDecompilerGLSL
 				if (((decompilerContext->contextRegisters[mmSQ_GSVS_RING_ITEMSIZE] & 0x7FFF) & 0xF) != 0)
 					debugBreakpoint();
 
+				// WWHD: the outputs are the ones _emitVSExports() gives a vertex shader with these exports, so the
+				// pixel shader is the same with and without a geometry shader. What it does not read stays inside.
+				LatteShaderPSInputTable* psInputTable = LatteSHRC_GetPSInputTable();
+				uint32 declared = 0, usedInputs = 0;
 				for (sint32 p = 0; p < decompilerContext->parsedGSCopyShader->numParam; p++)
 				{
-					if (decompilerContext->parsedGSCopyShader->paramMapping[p].exportType != 2)
+					const uint32 exportParam = decompilerContext->parsedGSCopyShader->paramMapping[p].exportParam;
+					if (decompilerContext->parsedGSCopyShader->paramMapping[p].exportType != 2 || exportParam >= 32 || (declared & (1u << exportParam)))
 						continue;
-					src->addFmt("layout(location = {}) out vec4 passG2PParameter{};" _CRLF, decompilerContext->parsedGSCopyShader->paramMapping[p].exportParam & 0x7F, (sint32)decompilerContext->parsedGSCopyShader->paramMapping[p].exportParam);
+					declared |= 1u << exportParam;
+					const uint32 semanticId = _getVertexShaderOutParamSemanticId(decompilerContext->contextRegisters, exportParam);
+					sint32 psInputIndex = -1;
+					for (sint32 f = 0; f < psInputTable->count && psInputIndex < 0; f++)
+						if (semanticId <= LATTE_ANALYZER_IMPORT_INDEX_PARAM_MAX && psInputTable->import[f].semanticId == semanticId)
+							psInputIndex = f;
+					if (psInputIndex < 0 || (usedInputs & (1u << psInputIndex)))
+					{
+						src->addFmt("vec4 passG2PParameter{};" _CRLF, exportParam);
+						continue;
+					}
+					usedInputs |= 1u << psInputIndex;
+					src->addFmt("layout(location = {}) ", psInputIndex);
+					if (psInputTable->import[psInputIndex].isFlat)
+						src->add("flat ");
+					if (psInputTable->import[psInputIndex].isNoPerspective)
+						src->add("noperspective ");
+					src->addFmt("out vec4 passParameterSem{};" _CRLF, semanticId);
+					src->addFmt("#define passG2PParameter{} passParameterSem{}" _CRLF, exportParam, semanticId);
 				}
+				const uint32 bytesPerVertex = std::max<uint32>(decompilerContext->contextRegisters[mmSQ_GS_VERT_ITEMSIZE] * 4, 1);
+				uint32 maxVerticesInGS = ((decompilerContext->contextRegisters[mmSQ_GSVS_RING_ITEMSIZE] & 0x7FFF) * 4) / bytesPerVertex;
+				if (!decompilerContext->analyzer.hasLoops && decompilerContext->analyzer.numEmitVertex < maxVerticesInGS)
+					maxVerticesInGS = decompilerContext->analyzer.numEmitVertex;
+				// The ring has room for more than Vulkan promises: 256 vertices and 1024 components in all, the position's
+				// included. The strip ends there
+				const uint32 vertexLimit = std::min<uint32>(256, 1024 / (4 * (1 + std::popcount(usedInputs))));
+				if (maxVerticesInGS > vertexLimit)
+				{
+					cemuLog_log(LogType::Force, "Geometry shader {:016x}: {} vertices of {} vec4, cut to {}", decompilerContext->shaderBaseHash, maxVerticesInGS, 1 + std::popcount(usedInputs), vertexLimit);
+					maxVerticesInGS = vertexLimit;
+				}
+				src->addFmt("layout(max_vertices = {}) out;" _CRLF, maxVerticesInGS);
 			}
 			else if (decompilerContext->shaderType == LatteConst::ShaderType::Pixel)
 			{

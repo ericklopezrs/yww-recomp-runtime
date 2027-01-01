@@ -23,6 +23,8 @@
 #define GPU7_CF_INST_CALL_FS			(0x13)
 #define GPU7_CF_INST_RETURN				(0x14)
 #define GPU7_CF_INST_EMIT_VERTEX		(0x15) // only available in geometry shader
+#define GPU7_CF_INST_EMIT_CUT_VERTEX	(0x16) // WWHD: emits, then ends the strip
+#define GPU7_CF_INST_CUT_VERTEX			(0x17) // WWHD: ends the strip
 #define GPU7_CF_INST_MEM_STREAM0_WRITE	(0x20) // for stream out
 #define GPU7_CF_INST_MEM_STREAM1_WRITE	(0x21) // for stream out
 #define GPU7_CF_INST_MEM_RING_WRITE		(0x26) // used to pass data to/from geometry shader

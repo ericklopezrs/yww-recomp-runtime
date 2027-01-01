@@ -441,6 +441,44 @@ void depth_alias_check() {
  expect_color(0,"a depth clear did not clear the colour mask");
  fprintf(stderr,"[renderer smoke] depth written over a colour buffer reaches it, and only when newer\n");
 }
+// The same memory read as a colour texture before anything drew colour there: only the depth image
+// exists, and its bits must be read (0 is transparent), not the (depth,0,0,1) of a depth view.
+// Formats that want the depth value keep reading the depth image itself.
+void depth_only_read_check(uint32_t format) {  // 32 bit colour format
+ const uint32_t w=64,h=32;std::vector<uint32_t> regs(0x10000,0);uint32_t slice=0;
+ const uint32_t addr=mem::host_alloc(w*h*4,2048),size=(w/8-1)|((w*h/64-1)<<10);
+ regs[mmDB_DEPTH_BASE]=addr;regs[mmDB_DEPTH_SIZE]=size;regs[mmDB_DEPTH_INFO]=6;regs[mmDB_HTILE_DATA_BASE]=(w<<16)|h;
+ Surface* depth=depth_target(regs.data(),&slice);
+ auto write_depth=[&](float value) {
+  transition_image(depth,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+  VkClearDepthStencilValue v{value,0};VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,1};
+  vkCmdClearDepthStencilImage(command_buffer(),depth->image,depth->layout,&v,1,&range);mark_gpu_written(depth);
+ };
+ auto sample=[&](uint32_t texFormat,uint32_t numFormat,bool depthSampler) {
+  const uint32_t words[7]={1u|(4u<<3)|((w/8-1)<<8)|((w-1)<<19),(h-1)|(texFormat<<26),addr>>8,0,
+                           (numFormat<<8)|(1u<<19)|(2u<<22)|(3u<<25),0,0};
+  return sampled_texture(words,depthSampler);
+ };
+ write_depth(0);
+ require(sample(0x0E,2,true)==depth&&sample(0x0E,2,false)==depth,"a depth or R32F read left the depth image");
+ Surface* color=sample(format,0,false);
+ require(color&&!color->isDepth,"a colour read of a depth buffer does not see its bits");
+ const uint8_t clear[4]={0,0,0,0},half[4]={0,0,0,0x3F};  // 0.5f is 0x3F000000
+ rgba_is(read_image(*color,VK_IMAGE_ASPECT_COLOR_BIT,4),clear,"depth 0 read as colour is not transparent");
+ uint64_t seq=color->writeSeq;
+ require(sample(format,0,false)==color&&color->writeSeq==seq,"an unchanged depth buffer was copied again");
+ write_depth(0.5f);
+ require(color->writeSeq==seq,"a depth write alone made a copy");
+ require(sample(0x0E,2,true)==depth&&sample(0x0E,2,false)==depth&&color->writeSeq==seq,
+         "a depth or R32F read changed once the colour image exists");
+ require(sample(format,0,false)==color,"the colour image was not reused");
+ rgba_is(read_image(*color,VK_IMAGE_ASPECT_COLOR_BIT,4),half,"newer depth bits did not reach the colour read");
+ // drawing colour there later uses the same image
+ regs[mmCB_COLOR0_BASE]=addr;regs[mmCB_COLOR0_SIZE]=size;regs[mmCB_COLOR0_INFO]=format<<2;regs[mmCB_COLOR0_TILE]=w;regs[mmCB_COLOR0_FRAG]=h;
+ seq=color->writeSeq;
+ require(color_target(regs.data(),0,&slice)==color&&color->writeSeq==seq,"the colour target is another image");
+ fprintf(stderr,"[renderer smoke] a depth buffer read as colour format %X gives its bits; depth reads keep the depth image\n",format);
+}
 // A CPU texture whose memory is reused by another of the same size and format but another tiling: the
 // cached surface must be decoded as the descriptor says, not as it was first seen. 32x96 BC3, macro
 // tiled (Yoshi's Woolly World, the pieces of a menu button).
@@ -799,7 +837,7 @@ int renderer_smoke_test() {
    for(size_t i=0;i<stencils.size();++i){float value;memcpy(&value,depths.data()+i*4,4);require(value==0.25f&&stencils[i]==0xa5,"depth/stencil clear differs");}
    fprintf(stderr,"[renderer smoke] depth/stencil upload and clear passed\n");
    depth_copy_check();
-   volume_target_check(); depth_alias_check(); texture_layout_check();
+   volume_target_check(); depth_alias_check(); depth_only_read_check(0x1A); depth_only_read_check(0x19); texture_layout_check();
    Image rendered(64,64,0x1a);dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
    if(R.tv.scan)destroy_surface_image(R.tv.scan.get());R.tv.scan=std::make_unique<Surface>();auto& scan=*R.tv.scan;scan.width=64;scan.height=64;scan.format=0x1a;scan.fmt=format_info(scan.format,false);create_surface_image(&scan,false);resample(&rendered.s,&scan,1);mark_gpu_written(&scan);
    auto capturePath=std::filesystem::temp_directory_path()/("wwhd-vulkan-smoke-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".png");

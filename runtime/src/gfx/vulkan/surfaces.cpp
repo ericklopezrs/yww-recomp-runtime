@@ -972,6 +972,15 @@ static Surface* adopt_newer_alias(Surface* s) {
     mark_gpu_written(s);
     return s;
 }
+// A 32 bit colour texture (RGBA8, 10 bit...) over a depth buffer wants the bits of the depth values.
+// Depth formats and R32F want the value itself and read the depth image (shadow maps, depth of field).
+static bool reads_depth_bits(const SurfaceDesc& d) {
+    if(d.isDepth||d.slices!=1||static_cast<Latte::E_DIM>(d.dim)!=Latte::E_DIM::DIM_2D)return false;
+    const FormatInfo f=format_info(d.format,false);
+    if(f.pixel==VK_FORMAT_UNDEFINED||f.pixel==VK_FORMAT_R32_SFLOAT||f.compressed||f.convert!=Convert::NONE||f.hostBytesPerBlock!=4)return false;
+    VkFormatProperties properties{};vkGetPhysicalDeviceFormatProperties(R.physicalDevice,f.pixel,&properties);
+    return properties.optimalTilingFeatures&VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;  // made as a colour buffer
+}
 static bool linear_aligned(const Surface* s) {
     return static_cast<Latte::E_HWTILEMODE>(s->tileMode)==Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED;
 }
@@ -1019,11 +1028,18 @@ Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
         follow_guest_layout(exact,d);return exact;
     }
     if(rendered) {
-        // the depth image stands in for an RGBA8 texture: it reads as (depth,0,0,1), not as its bits
-        if(rendered->isDepth&&depth_aliasable(rendered)&&(d.format&0x3F)==0x1A&&!rendered->colorReadLogged) {
-            rendered->colorReadLogged=true;
-            LOG("[vk] frame=%llu seq=%llu: RGBA8 texture %08X %ux%u is read from its depth image",
-                static_cast<unsigned long long>(R.frame),static_cast<unsigned long long>(rendered->writeSeq),d.addr,d.width,d.height);
+        if(rendered->isDepth&&depth_aliasable(rendered)&&reads_depth_bits(d)) {
+            // no colour image here yet, or only an older texture: look the address up as the colour buffer
+            // it also is, which takes over the depth bits. Later reads find it above, and copy only
+            // when the depth has changed.
+            SurfaceDesc target=d;target.mips=1;
+            Surface* color=find_or_create_surface(target,true);
+            if(color->gpuWritten)return color;
+            if(!rendered->colorReadLogged) {
+                rendered->colorReadLogged=true;
+                LOG("[vk] frame=%llu seq=%llu: colour texture %08X %ux%u fmt=%X is read from its depth image",
+                    static_cast<unsigned long long>(R.frame),static_cast<unsigned long long>(rendered->writeSeq),d.addr,d.width,d.height,d.format);
+            }
         }
         return rendered;
     }

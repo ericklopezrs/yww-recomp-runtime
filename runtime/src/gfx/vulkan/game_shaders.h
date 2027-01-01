@@ -32,12 +32,21 @@ struct Stage {
     std::map<int, int> dims;  // texture unit -> Latte dimension, when it is not 2D
     bool listed = false;      // some file stores exactly this register list (nothing was added to it)
 };
+// The stages of a program with a geometry shader (shaders.h, translate_geometry)
+struct Geometry {
+    const Stage* vs = nullptr;
+    const Stage* ps = nullptr;  // null: none
+    Stage gs;                   // registers of the geometry and the copy program
+    uint64_t copy = 0;          // the copy program
+};
 struct Content {
     std::mutex lock;
     std::deque<Stage> widened;  // plan.cpp: stages with added semantics
     std::map<uint64_t, Bytes> programs[2];  // [vertex]
     std::map<std::string, Stage> stages[2];  // by content (regs, dims), so repeats are one
     std::set<std::pair<const Stage*, const Stage*>> pairs;  // vertex, pixel (null: stream-out or none)
+    std::map<std::string, Geometry> geometry;     // by content; not in `pairs`
+    std::map<uint64_t, Bytes> geometryPrograms;   // geometry and copy programs
 
     const Stage* add(bool vertex, const uint8_t* code, size_t size, const Regs& regs, const std::map<int, int>& dims,
                      bool listed = true) {
@@ -108,8 +117,14 @@ Regs pm4(const uint8_t* p, size_t size);
 void scan(const Bytes& data, Content& content);
 size_t load_content(const std::string& folder, Content& content);
 // GLSL as the runtime would make it, with generic fetch; empty when it fails. Not thread-safe.
-std::string translate(bool vertex, const Bytes& program, uint64_t programHash, const Input& in);
+// With a geometry shader in the registers, the vertex stage is the one before it; ringParameters then
+// takes what it passes on, which translate_geometry needs.
+std::string translate(bool vertex, const Bytes& program, uint64_t programHash, const Input& in,
+                      uint32_t* ringParameters = nullptr);
+std::string translate_geometry(const Bytes& program, uint64_t programHash, const Bytes& copy, const Input& in,
+                               uint32_t ringParameters);
 Input prepared_input(const Stage& own, const Stage* pixel, bool vertex, uint32_t alpha);
+Input geometry_input(const Geometry& geometry);  // for its vertex and geometry stages
 Prepared prepare(const Content& content);
 DriverState driver_state(const precord::PipelineRecord& r);
 std::vector<DriverState> guesses(uint32_t shaderMask, int level);
@@ -123,6 +138,8 @@ struct PlanItem {
     uint32_t alpha = 0;
     DriverState state;
     uint64_t vh = 0, ph = 0;  // GLSL hashes (text_hash); ph is 0 without a pixel shader
+    const Geometry* geometry = nullptr;
+    uint64_t gh = 0;          // and its geometry shader's GLSL hash
     uint32_t uses = 0;        // game files whose materials ask for it; ~0 for the fixed set
 };
 
@@ -130,7 +147,7 @@ struct Plan {
     // materials' programs, all of content/, and what is not in the material shader archives
     Content materials, all, fixed;
     std::vector<PlanItem> items;  // no two alike; the most widely used first
-    size_t fixedItems = 0, jobs = 0, failedTranslations = 0;
+    size_t fixedItems = 0, geometryItems = 0, jobs = 0, failedTranslations = 0;
     // by programs' hash: the microcode, whichever content holds it
     const Bytes& program(bool vertex, uint64_t hash) const;
 };

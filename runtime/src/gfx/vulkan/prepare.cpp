@@ -80,7 +80,10 @@ std::string key_of(const PlanItem& item) {
                   (unsigned long long)item.ph, item.state.depthTest, item.state.logic, item.state.count,
                   item.state.defined, item.state.mask, item.state.blend,
                   item.state.blend ? blend_factors(item.state.control) : 0);
-    return text;
+    if (!item.geometry) return text;
+    char geometry[32];
+    std::snprintf(geometry, sizeof geometry, " gs %016llx", (unsigned long long)item.gh);
+    return text + std::string(geometry);
 }
 
 // What the renderer is told for one item: the registers, the fetch shader and the targets
@@ -92,13 +95,18 @@ public:
     }
 
     // Translates both stages; false (and counted) if one cannot be had
-    bool shaders(const PlanItem& item, vk::Shader*& vs, vk::Shader*& ps, LatteFetchShader*& fetch) {
+    bool shaders(const PlanItem& item, vk::Shader*& vs, vk::Shader*& ps, vk::Shader*& gs, LatteFetchShader*& fetch) {
         uint64_t fetchKey = 0;
-        load(*item.vs, prepared_input(*item.vs, item.ps, true, 0), true);
+        load(*item.vs, item.geometry ? geometry_input(*item.geometry) : prepared_input(*item.vs, item.ps, true, 0), true);
+        if (item.geometry) load_geometry(*item.geometry);
         fetch = fetch_shader(fetchKey);
         vs = vk::translate(regs_.data(), true, fetch, fetchKey, ~uint64_t{0}, ~uint64_t{0});
-        ps = nullptr;
+        ps = gs = nullptr;
         if (!vs || !vs->error.empty()) return false;
+        if (item.geometry) {
+            gs = vk::translate_geometry(regs_.data(), *vs);
+            if (!gs || !gs->error.empty()) return false;
+        }
         if (item.ps) {
             load(*item.ps, prepared_input(*item.ps, nullptr, false, item.alpha), false);
             ps = vk::translate(regs_.data(), false, nullptr, 0, ~uint64_t{0}, ~uint64_t{0});
@@ -108,12 +116,12 @@ public:
     }
 
     // whether the runtime's GLSL is the one the plan was made with
-    static bool same_text(const PlanItem& item, const vk::Shader* vs, const vk::Shader* ps) {
-        return text_hash(vs->glsl) == item.vh && (ps ? text_hash(ps->glsl) : 0) == item.ph;
+    static bool same_text(const PlanItem& item, const vk::Shader* vs, const vk::Shader* ps, const vk::Shader* gs) {
+        return text_hash(vs->glsl) == item.vh && (gs ? text_hash(gs->glsl) : 0) == item.gh && (ps ? text_hash(ps->glsl) : 0) == item.ph;
     }
 
     // `other`: state that must not matter, changed to check that it does not
-    std::shared_ptr<PreparationJob> job(const PlanItem& item, vk::Shader* vs, vk::Shader* ps,
+    std::shared_ptr<PreparationJob> job(const PlanItem& item, vk::Shader* vs, vk::Shader* ps, vk::Shader* gs,
                                         LatteFetchShader* fetch, VkPipelineCache cache, bool other) {
         const DriverState& state = item.state;
         regs_[REGADDR::CB_COLOR_CONTROL] = (state.logic ? state.logic - 1 : 0xCC) << 16 | state.blend << 8;
@@ -131,7 +139,7 @@ public:
             if (state.defined >> i & 1) colors[i] = &surfaces_[i];
         return preparation_job(regs_.data(), vs, ps, fetch,
                                other ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-                               colors, &depth_, cache, other);
+                               colors, &depth_, cache, other, gs);
     }
 
 private:
@@ -141,15 +149,32 @@ private:
         std::copy(in.textures.begin(), in.textures.end(),
                   regs_.begin() + (vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS));
         regs_[REGADDR::VGT_PRIMITIVE_TYPE] = in.primitive;
-        const Bytes& code = plan_.program(vertex, stage.program);
-        uint32_t& address = programs_[vertex][stage.program];
+        place(vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS, programs_[vertex][stage.program],
+              plan_.program(vertex, stage.program));
+    }
+    void place(uint32_t start, uint32_t& address, const Bytes& code) {
         if (!address) {
             address = mem::host_alloc(uint32_t(code.size()), 256);
             std::memcpy(mem::ptr(address), code.data(), code.size());
         }
-        const uint32_t start = vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS;
         regs_[start] = address >> 8;
         regs_[start + 1] = uint32_t(code.size()) >> 3;
+    }
+    // after load() of the vertex stage, whose program goes where it does before a geometry shader
+    void load_geometry(const Geometry& geometry) {
+        auto textures = [&](const Stage& stage, uint32_t base) {
+            for (uint32_t u = 0; u < 18; u++) {
+                const auto dim = stage.dims.find(int(u));
+                regs_[base + u * 7] = dim == stage.dims.end() ? 1 : dim->second;
+            }
+        };
+        textures(*geometry.vs, REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS);
+        textures(geometry.gs, REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS);
+        regs_[mmSQ_PGM_START_ES] = regs_[mmSQ_PGM_START_VS];
+        regs_[mmSQ_PGM_START_ES + 1] = regs_[mmSQ_PGM_START_VS + 1];
+        const auto& programs = plan_.all.geometryPrograms;
+        place(mmSQ_PGM_START_GS, geometryPrograms_[geometry.gs.program], programs.at(geometry.gs.program));
+        place(mmSQ_PGM_START_VS, geometryPrograms_[geometry.copy], programs.at(geometry.copy));
     }
 
     // one attribute per vertex semantic the registers list, as game_shaders.cpp translate() assumes
@@ -188,7 +213,7 @@ private:
     const Plan& plan_;
     std::vector<uint32_t> regs_;
     std::map<std::vector<uint32_t>, Fetch> fetches_;
-    std::map<uint64_t, uint32_t> programs_[2];  // guest address of each program's copy
+    std::map<uint64_t, uint32_t> programs_[2], geometryPrograms_;  // guest address of each program's copy
     std::array<Surface, 8> surfaces_;
     Surface depth_;
 };
@@ -241,6 +266,10 @@ Saved save(VkPipelineCache cache, const std::string& dir, std::vector<std::strin
 int prepare(const Options& options, const std::string& dir) {
     Plan plan;
     if (!build_plan(options.game + "/content", plan, say, [] { return stopRequested.load(); })) return 130;
+    if (!R.enabledFeatures.geometryShader && plan.geometryItems) {
+        printf("[prepare] %zu pipelines with a geometry shader left out: %s\n", plan.geometryItems, R.geometryShaderOff);
+        std::erase_if(plan.items, [](const PlanItem& item) { return item.geometry != nullptr; });
+    }
     std::vector<const PlanItem*> items;
     if (options.sample) items = sample_of(plan, options.sample);
     else for (const PlanItem& item : plan.items) items.push_back(&item);
@@ -340,7 +369,7 @@ int prepare(const Options& options, const std::string& dir) {
     };
 
     bool ok = true;
-    std::vector<std::pair<const PlanItem*, std::array<vk::Shader*, 2>>> batch;
+    std::vector<std::pair<const PlanItem*, std::array<vk::Shader*, 3>>> batch;
     std::vector<LatteFetchShader*> batchFetch;
     while (ok && !stopRequested && (!todo.empty() || !running.empty() || !waiting.empty())) {
         // shaders stay in memory with their SPIR-V: start over now and then, with nothing running
@@ -351,26 +380,26 @@ int prepare(const Options& options, const std::string& dir) {
             while (!todo.empty() && batch.size() < threads * 2) {
                 const PlanItem* item = todo.front();
                 todo.pop_front();
-                vk::Shader *vs = nullptr, *ps = nullptr;
+                vk::Shader *vs = nullptr, *ps = nullptr, *gs = nullptr;
                 LatteFetchShader* fetch = nullptr;
-                if (!builder.shaders(*item, vs, ps, fetch)) {
+                if (!builder.shaders(*item, vs, ps, gs, fetch)) {
                     failed++;
                     continue;
                 }
-                batch.push_back({item, {vs, ps}});
+                batch.push_back({item, {vs, ps, gs}});
                 batchFetch.push_back(fetch);
             }
             vk::wait_all_spirv();
             for (size_t i = 0; i < batch.size(); i++) {
                 const auto [item, shaders] = batch[i];
-                const auto [vs, ps] = shaders;
-                if (!vs->ready() || (ps && !ps->ready())) {
+                const auto [vs, ps, gs] = shaders;
+                if (!vs->ready() || (ps && !ps->ready()) || (gs && !gs->ready())) {
                     failed++;
                     continue;
                 }
-                if (!Builder::same_text(*item, vs, ps)) mismatched++;
+                if (!Builder::same_text(*item, vs, ps, gs)) mismatched++;
                 try {
-                    Running r{builder.job(*item, vs, ps, batchFetch[i], cache, false), item, vs->pipelineId};
+                    Running r{builder.job(*item, vs, ps, gs, batchFetch[i], cache, false), item, vs->pipelineId};
                     r.job->cancel = &stopRequested;
                     if (compiled.count(r.vertex)) submit(std::move(r));
                     else if (auto [w, first] = waiting.try_emplace(r.vertex); first) submit(std::move(r));
@@ -483,12 +512,12 @@ int verify(const Options& options, const std::string& dir) {
     double ms = 0;
     const size_t step = std::max<size_t>(1, items.size() / 500);
     for (size_t i = 0; i < items.size(); i += step) {
-        vk::Shader *vs = nullptr, *ps = nullptr;
+        vk::Shader *vs = nullptr, *ps = nullptr, *gs = nullptr;
         LatteFetchShader* fetch = nullptr;
-        if (!builder.shaders(*items[i], vs, ps, fetch)) continue;
+        if (!builder.shaders(*items[i], vs, ps, gs, fetch)) continue;
         vk::wait_all_spirv();
-        if (!vs->ready() || (ps && !ps->ready())) continue;
-        auto job = builder.job(*items[i], vs, ps, fetch, cache, true);
+        if (!vs->ready() || (ps && !ps->ready()) || (gs && !gs->ready())) continue;
+        auto job = builder.job(*items[i], vs, ps, gs, fetch, cache, true);
         job->run();
         asked++;
         hits += job->result == VK_SUCCESS;

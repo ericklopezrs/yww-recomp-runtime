@@ -120,6 +120,63 @@ Regs gx2_regs(const uint8_t* p, bool vertex) {
     return r;
 }
 
+// Programs with a geometry shader: an FSHA entry (below) with its record at +0x38 and the copy program's at
+// +0x3C (stage 3), all marked 2 where the others have 1. Their vertex stage gets no added semantics: the
+// shapes drawn with them have the listed ones.
+bool parse_geometry(const uint8_t* d, size_t n, size_t x, Content& content) {
+    auto word = [&](size_t i) { return i + 4 <= n ? be(d + i) : 0u; };
+    auto target = [&](size_t i) { return int64_t(i) + int32_t(word(i)); };
+    struct Record { const uint8_t* code; size_t size; const uint8_t* list; size_t listSize; };
+    auto record = [&](size_t from, uint32_t stage, Record& out) {
+        const int64_t at = target(from);
+        if (!word(from) || at < 0 || at + 24 > int64_t(n) || word(at) != (stage << 24 | 0x020000)) return false;
+        const uint32_t size = word(at + 8), listSize = word(at + 12);
+        const int64_t code = target(at + 16), list = target(at + 20);
+        if (size < 16 || size > 0x80000 || size % 8 || listSize < 8 || listSize > 0x400 || code < 0 || list < 0 ||
+            code + size > int64_t(n) || list + listSize > int64_t(n))
+            return false;
+        out = {d + code, size, d + list, listSize};
+        return true;
+    };
+    Record v, g, c, p;
+    if (!record(x, 2, v) || !record(x + 4, 4, g) || !record(x + 8, 3, c)) return false;
+    const bool hasPixel = record(x + 12, 5, p);
+    const int64_t model = target(x + 0x14);
+    if (model < 0 || model + 0x50 > int64_t(n)) return false;
+    Geometry out;
+    std::map<int, int> dims[3];
+    const uint32_t samplers = d[model + 9];
+    const int64_t types = target(model + 0x44), units = target(x - 0x34 + 0x2C);
+    if (types >= 0 && units >= 0 && types + 8 * int64_t(samplers) <= int64_t(n) &&
+        units + 4 * int64_t(samplers) <= int64_t(n))
+        for (uint32_t s = 0; s < samplers; s++) {
+            const int dim = latte_dim(d[types + 8 * s + 1]);
+            for (int stage = 0; stage < 3; stage++)  // vertex, geometry, pixel
+                if (dim != 1 && d[units + 4 * s + stage] < 18) dims[stage][d[units + 4 * s + stage]] = dim;
+        }
+    out.gs.program = hash_bytes(g.code, g.size);
+    out.gs.regs = pm4(g.list, g.listSize);
+    for (const auto& [r, value] : pm4(c.list, c.listSize)) out.gs.regs[r] = value;
+    out.gs.dims = dims[1];
+    out.copy = hash_bytes(c.code, c.size);
+    out.vs = content.add(true, v.code, v.size, pm4(v.list, v.listSize), dims[0]);
+    if (hasPixel) out.ps = content.add(false, p.code, p.size, pm4(p.list, p.listSize), dims[2]);
+    std::string id;
+    auto stage = [&](const Stage* s) {
+        id += s ? std::to_string(s->program) : "-";
+        if (s) for (const auto& [r, value] : s->regs) id += ' ' + std::to_string(r) + ':' + std::to_string(value);
+        if (s) for (const auto& [u, dim] : s->dims) id += " t" + std::to_string(u) + ':' + std::to_string(dim);
+        id += '|';
+    };
+    stage(out.vs), stage(&out.gs), stage(out.ps);
+    id += std::to_string(out.copy);
+    std::lock_guard<std::mutex> guard(content.lock);
+    content.geometryPrograms.try_emplace(out.gs.program, g.code, g.code + g.size);
+    content.geometryPrograms.try_emplace(out.copy, c.code, c.code + c.size);
+    content.geometry.try_emplace(std::move(id), std::move(out));
+    return true;
+}
+
 // One FSHA (NintendoWare shader archive, Wii U). A program table entry points at its vertex record
 // (+0x34) and pixel record (+0x40) and back at its shading model (+0x48). A record is
 // {stage, 0, size, list size, program, register list}. The shading model names the vertex attributes
@@ -144,7 +201,9 @@ void parse_fsha(const uint8_t* d, size_t n, Content& content) {
     };
     for (size_t x = 0x34; x + 0x18 <= n; x += 4) {
         Record v, p;
-        if (!word(x) || !record(target(x), 2, v)) continue;
+        if (!word(x)) continue;
+        if (parse_geometry(d, n, x, content)) continue;
+        if (!record(target(x), 2, v)) continue;
         const bool hasPixel = word(x + 12) && record(target(x + 12), 5, p);
         const int64_t model = target(x + 0x14);
         if (model < 0 || model + 0x50 > int64_t(n)) continue;
@@ -292,7 +351,8 @@ size_t load_content(const std::string& folder, Content& content) {
 
 // The runtime's decompile() (gfx/vulkan/shaders.cpp) without graphics packs, vertex shaders with
 // generic fetch: the GLSL then does not depend on the fetch shader's formats.
-std::string translate(bool vertex, const Bytes& program, uint64_t programHash, const Input& in) {
+std::string translate(bool vertex, const Bytes& program, uint64_t programHash, const Input& in,
+                      uint32_t* ringParameters) {
     static std::vector<uint32_t> regs(0x10000);
     std::fill(regs.begin(), regs.end(), 0);
     std::copy(in.context.begin(), in.context.end(), regs.begin() + precord::kContextBase);
@@ -324,6 +384,7 @@ std::string translate(bool vertex, const Bytes& program, uint64_t programHash, c
     options.strictMul = true;
     options.genericFetch = vertex;
     options.useTFViaSSBO = vertex && regs[mmVGT_STRMOUT_EN];
+    options.usesGeometryShader = vertex && regs[Latte::REGADDR::VGT_GS_MODE] & 3;
     uint8_t* code = const_cast<uint8_t*>(program.data());
     const uint32_t size = uint32_t(program.size());
     if (!vertex) options.areaSampledTextures = gfx::area_sample::units_for_pixel_shader(code, size);
@@ -333,13 +394,38 @@ std::string translate(bool vertex, const Bytes& program, uint64_t programHash, c
     else LatteDecompiler_DecompilePixelShader(base, regs.data(), code, size, options, &output);
     if (!output.shader || output.shader->hasError || !output.shader->strBuf_shaderSource) return {};
     std::string glsl = output.shader->strBuf_shaderSource->c_str();
+    if (ringParameters) *ringParameters = output.shader->ringParameterCount;
     delete output.shader->strBuf_shaderSource;
     delete output.shader;
     if (options.areaSampledTextures) gfx::area_sample::rewrite(glsl, options.areaSampledTextures, false);
-    if (vertex) {
+    if (vertex && !options.usesGeometryShader) {
         const size_t main = glsl.find("void main(");
         if (main != std::string::npos) glsl.insert(main, "invariant gl_Position;\n");
     }
+    return glsl;
+}
+
+// as translate_geometry() of gfx/vulkan/shaders.cpp
+std::string translate_geometry(const Bytes& program, uint64_t programHash, const Bytes& copy, const Input& in,
+                               uint32_t ringParameters) {
+    std::vector<uint32_t> regs(0x10000);
+    std::copy(in.context.begin(), in.context.end(), regs.begin() + precord::kContextBase);
+    std::copy(in.textures.begin(), in.textures.end(), regs.begin() + Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS);
+    regs[Latte::REGADDR::VGT_PRIMITIVE_TYPE] = in.primitive;
+    LatteShader_UpdatePSInputs(regs.data());
+    LatteDecompilerOptions options;
+    options.usesGeometryShader = true;
+    options.strictMul = true;
+    LatteDecompilerOutput_t output{};
+    LatteDecompiler_DecompileGeometryShader(programHash ^ 0x3333, regs.data(), const_cast<uint8_t*>(program.data()),
+        uint32_t(program.size()), const_cast<uint8_t*>(copy.data()), uint32_t(copy.size()), ringParameters, options, &output);
+    std::string glsl;
+    if (output.shader && !output.shader->hasError && output.shader->strBuf_shaderSource)
+        glsl = output.shader->strBuf_shaderSource->c_str();
+    if (output.shader) delete output.shader->strBuf_shaderSource;
+    delete output.shader;
+    if (const size_t main = glsl.find("void main("); main != std::string::npos)
+        glsl.insert(main, "invariant gl_Position;\n");
     return glsl;
 }
 
@@ -363,6 +449,17 @@ Input prepared_input(const Stage& own, const Stage* pixel, bool vertex, uint32_t
         const auto d = own.dims.find(u);
         in.textures[u * 7] = d == own.dims.end() ? 1 : d->second;
     }
+    return in;
+}
+
+// Triangles, as every shape of the game with one of these programs
+Input geometry_input(const Geometry& geometry) {
+    Stage all;
+    for (const Stage* stage : {geometry.ps, geometry.vs, &geometry.gs})
+        if (stage)
+            for (const auto& [r, v] : stage->regs) all.regs[r] = v;
+    all.regs.try_emplace(Latte::REGADDR::VGT_GS_MODE - 0xA000, 3);
+    Input in = prepared_input(all, nullptr, true, 0);
     return in;
 }
 

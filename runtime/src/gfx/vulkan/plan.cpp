@@ -404,12 +404,13 @@ bool build_plan(const std::string& content, Plan& plan, void (*progress)(const c
                    const DriverState& state, const std::set<uint32_t>* from) {
         auto [it, fresh] = made.try_emplace({vh, ph, state}, plan.items.size());
         if (fresh) {
-            plan.items.push_back({vs, ps, alpha, state, vh, ph, 0});
+            plan.items.push_back({vs, ps, alpha, state, vh, ph});
             users.emplace_back();
         }
         if (from) users[it->second].insert(from->begin(), from->end());
         else plan.items[it->second].uses = ~0u;
     };
+    std::set<std::tuple<uint64_t, uint64_t, uint64_t, DriverState>> geometryMade;
     std::map<std::string, uint64_t> done;  // stage and registers -> GLSL hash
     auto glsl = [&](const std::string& id, const Stage& stage, bool vertex, const Input& in) {
         auto [it, fresh] = done.try_emplace(id, 0);
@@ -528,8 +529,46 @@ bool build_plan(const std::string& content, Plan& plan, void (*progress)(const c
     }
     plan.materials.widened = std::move(widened);
 
+    // programs with a geometry shader, all of them: few, and their materials are not followed
+    const size_t geometryFirst = plan.items.size();
+    for (const auto& [name, geometry] : plan.all.geometry) {
+        if (cancelled()) return false;
+        Input in = geometry_input(geometry);
+        auto textures = [&](const Stage& stage) {
+            for (uint32_t u = 0; u < 18; u++) {
+                const auto dim = stage.dims.find(int(u));
+                in.textures[u * 7] = dim == stage.dims.end() ? 1 : dim->second;
+            }
+            return in;
+        };
+        uint32_t ring = 0;
+        const std::string vs = translate(true, plan.program(true, geometry.vs->program), geometry.vs->program,
+                                         textures(*geometry.vs), &ring);
+        const std::string gs = translate_geometry(plan.all.geometryPrograms.at(geometry.gs.program), geometry.gs.program,
+                                                  plan.all.geometryPrograms.at(geometry.copy), textures(geometry.gs), ring);
+        if (vs.empty() || gs.empty() || !geometry.ps) {
+            plan.failedTranslations += geometry.ps != nullptr;
+            continue;
+        }
+        const auto mask = geometry.ps->regs.find(mmCB_SHADER_MASK - 0xA000);
+        for (uint32_t alpha : {0u, 8u | 4u, 8u | 6u}) {
+            const uint64_t ph = glsl("p" + id(*geometry.ps) + " a" + std::to_string(alpha), *geometry.ps, false,
+                                     prepared_input(*geometry.ps, nullptr, false, alpha));
+            if (!ph) continue;
+            // opaque, blended (over) and depth only, with and without depth test
+            for (const DriverState& state : guesses(mask == geometry.ps->regs.end() ? 0 : mask->second, 2)) {
+                PlanItem item{geometry.vs, geometry.ps, alpha, state, text_hash(vs), ph};
+                item.geometry = &geometry;
+                item.gh = text_hash(gs);
+                if (geometryMade.insert({item.vh, item.gh, item.ph, state}).second) plan.items.push_back(item);
+            }
+        }
+    }
+    plan.geometryItems = plan.items.size() - geometryFirst;
+
     // the fixed set first, then what most of the game's files ask for
-    for (size_t i = plan.fixedItems; i < plan.items.size(); i++) plan.items[i].uses = uint32_t(users[i].size());
+    for (size_t i = geometryFirst; i < plan.items.size(); i++) plan.items[i].uses = ~0u;
+    for (size_t i = plan.fixedItems; i < geometryFirst; i++) plan.items[i].uses = uint32_t(users[i].size());
     std::stable_sort(plan.items.begin(), plan.items.end(),
                      [](const PlanItem& a, const PlanItem& b) { return a.uses > b.uses; });
     return true;

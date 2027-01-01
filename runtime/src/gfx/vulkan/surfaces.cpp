@@ -972,6 +972,21 @@ static Surface* adopt_newer_alias(Surface* s) {
     mark_gpu_written(s);
     return s;
 }
+static bool linear_aligned(const Surface* s) {
+    return static_cast<Latte::E_HWTILEMODE>(s->tileMode)==Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED;
+}
+// Surfaces are found by address, size and format. The game may free a texture and load another one
+// there with the same three but another tiling (the swizzle depends on the allocation order): what is
+// read from guest memory must follow the descriptor in use, or its blocks come out shuffled.
+static void follow_guest_layout(Surface* s,const SurfaceDesc& d) {
+    const bool mipsMoved=d.mips>1&&s->mips>1&&s->mipAddr!=d.mipAddr;
+    if(s->tileMode==d.tileMode&&s->swizzle==d.swizzle&&s->pitch==d.pitch&&!mipsMoved)return;
+    s->tileMode=d.tileMode;s->swizzle=d.swizzle;s->pitch=d.pitch;
+    if(mipsMoved)s->mipAddr=d.mipAddr;
+    if(linear_aligned(s)&&!s->isDepth&&std::find(R.linearTargets.begin(),R.linearTargets.end(),s)==R.linearTargets.end())
+        R.linearTargets.push_back(s);
+    s->dirty=true;s->lastCheckedFrame=~0ull;  // the same bytes now mean another picture
+}
 Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
     if(!d.addr)return nullptr;
     auto range=R.surfaces.equal_range(d.addr);
@@ -999,8 +1014,11 @@ Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
             if(!exact||s->writeSeq>exact->writeSeq)exact=s;
         } else if(!forRendering&&s->gpuWritten&&(s->format&0x3f)==(d.format&0x3f))consider(s);
     }
-    if(exact&&(exact->gpuWritten||!rendered||exact->writeSeq>rendered->writeSeq))return exact->gpuWritten?adopt_newer_alias(exact):exact;
-    if(rendered)return rendered;if(exact)return exact;
+    if(exact&&(exact->gpuWritten||!rendered||exact->writeSeq>rendered->writeSeq)) {
+        if(exact->gpuWritten)return adopt_newer_alias(exact);
+        follow_guest_layout(exact,d);return exact;
+    }
+    if(rendered)return rendered;
     auto s=std::make_unique<Surface>();
     s->addr=d.addr;s->mipAddr=d.mipAddr;s->width=std::max(d.width,1u);s->height=std::max(d.height,1u);
     s->slices=std::max(d.slices,1u);s->pitch=d.pitch;s->mips=forRendering?1:std::max(d.mips,1u);
@@ -1025,7 +1043,7 @@ Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
             else if(!raw->isDepth&&depth_aliasable(o))raw->depthAlias=true;
         }
     }
-    if(!raw->isDepth&&static_cast<Latte::E_HWTILEMODE>(raw->tileMode)==Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED)R.linearTargets.push_back(raw);
+    if(!raw->isDepth&&linear_aligned(raw))R.linearTargets.push_back(raw);
     return forRendering?adopt_newer_alias(raw):raw;
 }
 static uint32_t mip_base(Surface* s,uint32_t level) {
@@ -1216,7 +1234,7 @@ void write_back_linear_targets() {
     const uint64_t t0=rprof::now_ns();uint64_t readNs=0,bytesDone=0;uint32_t count=0;
     // linear aligned only: a tile mode of 0 can also be GX2's "default" (a tiled copy destination)
     for(Surface* s:R.linearTargets) {
-        if(!s->gpuWritten||s->writtenBackSeq==s->writeSeq||!s->image)continue;
+        if(!s->gpuWritten||s->writtenBackSeq==s->writeSeq||!s->image||!linear_aligned(s))continue;
         s->writtenBackSeq=s->writeSeq;
         if(s->arrayLayers!=1||!can_write_back(s))continue;
         const uint32_t addr=s->addr;

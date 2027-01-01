@@ -441,6 +441,50 @@ void depth_alias_check() {
  expect_color(0,"a depth clear did not clear the colour mask");
  fprintf(stderr,"[renderer smoke] depth written over a colour buffer reaches it, and only when newer\n");
 }
+// A CPU texture whose memory is reused by another of the same size and format but another tiling: the
+// cached surface must be decoded as the descriptor says, not as it was first seen. 32x96 BC3, macro
+// tiled (Yoshi's Woolly World, the pieces of a menu button).
+void texture_layout_check() {
+ const uint32_t bw=8,bh=24,pitch=32,tiledHeight=32,block=16;
+ const uint32_t base=mem::host_alloc(pitch*tiledHeight*block*2,0x800);
+ auto each_block=[&](uint32_t swizzle,auto&& visit) {  // (offset in the picture, guest address)
+  LatteAddrLib::CachedSurfaceAddrInfo info;
+  LatteAddrLib::SetupCachedSurfaceAddrInfo(&info,0,0,block*8,pitch,tiledHeight,1,1,Latte::E_HWTILEMODE::TM_2D_TILED_THIN1,false,(swizzle>>8)&1,(swizzle>>9)&3);
+  for(uint32_t y=0;y<bh;++y)for(uint32_t x=0;x<bw;++x)
+   visit((y*bw+x)*block,base+LatteAddrLib::ComputeSurfaceAddrFromCoordMacroTiledCached(x,y,&info));
+ };
+ auto upload=[&](uint32_t swizzle,uint8_t seed) {
+  std::vector<uint8_t> blocks(bw*bh*block);
+  for(size_t i=0;i<blocks.size();++i)blocks[i]=uint8_t(i/block*7+i%block+seed);
+  each_block(swizzle,[&](size_t at,uint32_t guest){memcpy(mem::ptr(guest),&blocks[at],block);});
+  return blocks;
+ };
+ auto read=[&](uint32_t swizzle) {
+  std::vector<uint8_t> blocks(bw*bh*block);
+  each_block(swizzle,[&](size_t at,uint32_t guest){memcpy(&blocks[at],mem::ptr(guest),block);});
+  return blocks;
+ };
+ auto check=[&](uint32_t swizzle,const std::vector<uint8_t>& expected,const char* what) {
+  const uint32_t words[7]={1u|(4u<<3)|((pitch*4/8-1)<<8)|(31u<<19),95u|(0x33u<<26),(base|swizzle)>>8,0,
+                           (1u<<19)|(2u<<22)|(3u<<25),0,0};
+  Surface* s=sampled_texture(words,false);
+  require(s&&s->fmt.pixel==VK_FORMAT_BC3_UNORM_BLOCK&&s->extent.width==32&&s->extent.height==96,"tiled texture surface");
+  Buffer b=create_readback_buffer(expected.size());
+  transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+  VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={32,96,1};
+  auto c=command_buffer();vkCmdCopyImageToBuffer(c,s->image,s->layout,b.buffer,1,&copy);
+  VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=b.buffer;barrier.size=VK_WHOLE_SIZE;
+  vkCmdPipelineBarrier(c,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
+  flush();
+  const bool same=!memcmp(b.mapped,expected.data(),expected.size());
+  defer_buffer(b);require(same,what);
+ };
+ auto first=upload(0x400,1);check(0x400,first,"tiled texture differs");
+ auto second=upload(0x500,90);check(0x500,second,"a texture at a reused address was decoded with the old swizzle");
+ // the same bytes read with the other swizzle, without any write in between
+ check(0x400,read(0x400),"unchanged memory kept the picture of the previous swizzle");
+ fprintf(stderr,"[renderer smoke] texture at a reused address follows its descriptor's tiling\n");
+}
 void triangle(Surface& s) {
  struct Resources {
   VkShaderModule vs=VK_NULL_HANDLE,ps=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkPipeline pipeline=VK_NULL_HANDLE;
@@ -755,7 +799,7 @@ int renderer_smoke_test() {
    for(size_t i=0;i<stencils.size();++i){float value;memcpy(&value,depths.data()+i*4,4);require(value==0.25f&&stencils[i]==0xa5,"depth/stencil clear differs");}
    fprintf(stderr,"[renderer smoke] depth/stencil upload and clear passed\n");
    depth_copy_check();
-   volume_target_check(); depth_alias_check();
+   volume_target_check(); depth_alias_check(); texture_layout_check();
    Image rendered(64,64,0x1a);dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
    if(R.tv.scan)destroy_surface_image(R.tv.scan.get());R.tv.scan=std::make_unique<Surface>();auto& scan=*R.tv.scan;scan.width=64;scan.height=64;scan.format=0x1a;scan.fmt=format_info(scan.format,false);create_surface_image(&scan,false);resample(&rendered.s,&scan,1);mark_gpu_written(&scan);
    auto capturePath=std::filesystem::temp_directory_path()/("wwhd-vulkan-smoke-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".png");

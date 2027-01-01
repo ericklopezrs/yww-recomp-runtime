@@ -1018,7 +1018,15 @@ Surface* find_or_create_surface(const SurfaceDesc& d,bool forRendering) {
         if(exact->gpuWritten)return adopt_newer_alias(exact);
         follow_guest_layout(exact,d);return exact;
     }
-    if(rendered)return rendered;
+    if(rendered) {
+        // the depth image stands in for an RGBA8 texture: it reads as (depth,0,0,1), not as its bits
+        if(rendered->isDepth&&depth_aliasable(rendered)&&(d.format&0x3F)==0x1A&&!rendered->colorReadLogged) {
+            rendered->colorReadLogged=true;
+            LOG("[vk] frame=%llu seq=%llu: RGBA8 texture %08X %ux%u is read from its depth image",
+                static_cast<unsigned long long>(R.frame),static_cast<unsigned long long>(rendered->writeSeq),d.addr,d.width,d.height);
+        }
+        return rendered;
+    }
     auto s=std::make_unique<Surface>();
     s->addr=d.addr;s->mipAddr=d.mipAddr;s->width=std::max(d.width,1u);s->height=std::max(d.height,1u);
     s->slices=std::max(d.slices,1u);s->pitch=d.pitch;s->mips=forRendering?1:std::max(d.mips,1u);

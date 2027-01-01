@@ -37,6 +37,7 @@ struct Surface {
  // a colour surface at the address of a D32 float depth buffer: depth written after the colour is
  // copied over before the next colour use (adopt_depth_bits), through aliasScratch
  bool depthAlias=false; Buffer aliasScratch;
+ bool colorReadLogged=false; // depth surface: a colour texture read was reported (find_or_create_surface)
  uint64_t valueSeq=0; // writeSeq of the last write that changed the values (not a depth test alone)
  uint64_t writtenBackSeq=0; // writeSeq when last written back to guest memory (linear surfaces, write_back_linear_targets)
  // CPU textures: write stamp (write_watch.h) of all levels' pages at the last full check

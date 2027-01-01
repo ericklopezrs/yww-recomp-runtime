@@ -2,6 +2,7 @@
 #include "gx2/gx2.h"
 #include <zlib.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -39,7 +40,7 @@ float half(uint16_t value) {
  return value&0x8000?-magnitude:magnitude;
 }
 uint8_t quantize(float value) {if(std::isnan(value))return 0;return uint8_t(std::clamp(value,0.0f,1.0f)*255+0.5f);}
-std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb) {
+std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb,std::array<uint8_t,2>* alpha=nullptr) {
  uint32_t bytes=0;bool alreadySrgb=false;
  switch(source.fmt.pixel) {
  case VK_FORMAT_R8G8B8A8_SRGB:case VK_FORMAT_B8G8R8A8_SRGB:alreadySrgb=true;[[fallthrough]];
@@ -80,11 +81,19 @@ std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb) {
    }
    for(unsigned c=0;c<3;++c){float v=color[c];if(encodeSrgb&&!alreadySrgb)v=v<=0.0031308f?v*12.92f:1.055f*std::pow(v,1/2.4f)-0.055f;rgba[i*4+c]=quantize(v);}rgba[i*4+3]=255;
   }
+  if(alpha) {  // smallest and largest stored alpha (the picture itself is opaque); 255 without one
+   *alpha={255,255};
+   const auto format=source.fmt.pixel;
+   if(format==VK_FORMAT_R8G8B8A8_UNORM||format==VK_FORMAT_R8G8B8A8_SRGB||format==VK_FORMAT_B8G8R8A8_UNORM||format==VK_FORMAT_B8G8R8A8_SRGB) {
+    *alpha={255,0};
+    for(size_t i=0;i<count;++i){const uint8_t a=raw[i*4+3];(*alpha)[0]=std::min((*alpha)[0],a);(*alpha)[1]=std::max((*alpha)[1],a);}
+   }
+  }
   defer_buffer(buffer);return rgba;
  }catch(...){defer_buffer(buffer);throw;}
 }
 }
-std::vector<uint8_t> read_surface_rgba(Surface& source,bool encodeSrgb) { return read_rgba(source,encodeSrgb); }
+std::vector<uint8_t> read_surface_rgba(Surface& source,bool encodeSrgb,std::array<uint8_t,2>* alpha) { return read_rgba(source,encodeSrgb,alpha); }
 void write_rgba_png(const std::string& path,uint32_t width,uint32_t height,const std::vector<uint8_t>& rgba) {
  write_png(path,width,height,rgba);
 }

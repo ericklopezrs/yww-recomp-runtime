@@ -97,7 +97,9 @@ void write_image(const std::string& name, Surface* s) {
     if (!s || !s->image || S.images >= max_images()) return;
     const VkImageLayout before = s->layout;
     try {
-        write_rgba_png(S.folder + "/" + name, s->extent.width, s->extent.height, read_surface_rgba(*s, false));
+        std::array<uint8_t, 2> alpha{};
+        write_rgba_png(S.folder + "/" + name, s->extent.width, s->extent.height, read_surface_rgba(*s, false, &alpha));
+        line("  image %s alpha=%u..%u", name.c_str(), alpha[0], alpha[1]);
         ++S.images;
     } catch (const std::exception& e) {
         line("  no image %s: %s", name.c_str(), e.what());

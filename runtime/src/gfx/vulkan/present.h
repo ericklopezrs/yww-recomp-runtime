@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -23,7 +24,8 @@ bool record_signature(int slot,Surface& source,bool sourceLinear);
 std::vector<float> read_signature(int slot);
 void reset_signatures();
 // capture.cpp: a colour surface read back as RGBA8 (encodeSrgb: linear values to display encoding)
-std::vector<uint8_t> read_surface_rgba(Surface& source,bool encodeSrgb);
+// alpha: if set, the smallest and largest stored alpha of an 8 bit RGBA surface (the result is opaque)
+std::vector<uint8_t> read_surface_rgba(Surface& source,bool encodeSrgb,std::array<uint8_t,2>* alpha=nullptr);
 // Swapchain replacement calls reset only after the device is idle. Views and
 // shared pipelines otherwise remain alive through submission completion.
 void reset_present_screen(Screen& screen);

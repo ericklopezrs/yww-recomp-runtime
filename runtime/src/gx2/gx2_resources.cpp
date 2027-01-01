@@ -276,6 +276,7 @@ HLE(gx2, GX2SetVertexShader) {
     if (gs_mode) {
         set_regs(mmSQ_PGM_START_ES, &tmp[mmSQ_PGM_START_ES], 2);
         set_reg(mmSQ_PGM_RESOURCES_ES, tmp[mmSQ_PGM_RESOURCES_ES]);
+        set_reg(mmSQ_ESGS_RING_ITEMSIZE, tmp[mmSQ_ESGS_RING_ITEMSIZE]);
     } else {
         set_regs(mmSQ_PGM_START_VS, &tmp[mmSQ_PGM_START_VS], 2);
         set_reg(mmSQ_PGM_RESOURCES_VS, tmp[mmSQ_PGM_RESOURCES_VS]);
@@ -321,10 +322,20 @@ HLE(gx2, GX2SetPixelShader) {
 }
 
 HLE(gx2, GX2SetGeometryShader) {
-    // TODO: geometry shaders (Metal object/mesh shader path)
-    static bool warned = false;
-    if (!warned) { warned = true; LOG("[gx2] geometry shaders not implemented yet"); }
+    // Drawn by the Vulkan renderer only. GX2SetShaderModeEx turns the stage on and off.
+    static thread_local uint32 tmp[gx2::kNumRegs];
+    const uint32 gs = arg(c, 0);
+    if (!gs) return;
+    gx2::bind_geometry_shader_regs(tmp, gs);
+    set_regs(mmSQ_PGM_START_GS, &tmp[mmSQ_PGM_START_GS], 2);
+    set_regs(mmSQ_PGM_START_VS, &tmp[mmSQ_PGM_START_VS], 2);
+    for (uint32 reg : {mmSQ_PGM_RESOURCES_GS, mmSQ_PGM_RESOURCES_VS, mmVGT_GS_OUT_PRIM_TYPE, int(REGADDR::VGT_GS_MODE),
+                       mmPA_CL_VS_OUT_CNTL, mmSQ_GS_VERT_ITEMSIZE, mmSQ_GSVS_RING_ITEMSIZE, mmSPI_VS_OUT_CONFIG,
+                       mmVGT_STRMOUT_BUFFER_EN})
+        set_reg(reg, tmp[reg]);
+    if (const uint32 n = std::min<uint32>(ld32(gs + 0x1C), 10)) set_regs(mmSPI_VS_OUT_ID_0, &tmp[mmSPI_VS_OUT_ID_0], n);
 }
+// The renderers pass vertices from stage to stage without these buffers
 HLE(gx2, GX2SetGeometryShaderInputRingBuffer) {}
 HLE(gx2, GX2SetGeometryShaderOutputRingBuffer) {}
 

@@ -12,6 +12,12 @@ constexpr uint32 VS_PGM_RESOURCES = 0x00, VS_PRIMITIVEID_EN = 0x04, VS_OUT_CONFI
                  VS_SHADER_SIZE = 0xD0, VS_SHADER_PTR = 0xD4, VS_SHADER_MODE = 0xD8, VS_RBUFFER = 0x124;
 // GX2PixelShader
 constexpr uint32 PS_REGS = 0x00, PS_SHADER_SIZE = 0xA4, PS_SHADER_PTR = 0xA8, PS_RBUFFER = 0xD8;
+// GX2GeometryShader: the registers, then the geometry program and the copy program (the one that runs as VS)
+constexpr uint32 GS_PGM_RESOURCES = 0x00, GS_OUT_PRIM_TYPE = 0x04, GS_MODE = 0x08, GS_PA_CL_VS_OUT_CNTL = 0x0C,
+                 GS_COPY_PGM_RESOURCES = 0x10, GS_VERT_ITEMSIZE = 0x14, GS_VS_OUT_CONFIG = 0x18, GS_VS_OUT_ID_COUNT = 0x1C,
+                 GS_VS_OUT_ID = 0x20, GS_STRMOUT_BUFFER_EN = 0x48, GS_SHADER_SIZE = 0x4C, GS_SHADER_PTR = 0x50,
+                 GS_COPY_SIZE = 0x54, GS_COPY_PTR = 0x58, GS_RING_ITEMSIZE = 0x88, GS_RBUFFER = 0xA0, GS_COPY_RBUFFER = 0xB0;
+constexpr uint32 VS_RING_ITEMSIZE = 0x10C;
 // GX2RBuffer: +0 flags, +4 elementSize, +8 elementCount, +C ptr
 
 static uint32 rbuffer_addr(uint32 rb, uint32* size) {
@@ -44,6 +50,7 @@ void bind_vertex_shader_regs(uint32* regs, uint32 vs) {
         regs[mmSQ_PGM_START_ES] = prog >> 8;
         regs[mmSQ_PGM_START_ES + 1] = size >> 3;
         regs[mmSQ_PGM_RESOURCES_ES] = ld32(vs + VS_PGM_RESOURCES);
+        regs[mmSQ_ESGS_RING_ITEMSIZE] = ld32(vs + VS_RING_ITEMSIZE);
     } else {
         regs[mmSQ_PGM_START_VS] = prog >> 8;
         regs[mmSQ_PGM_START_VS + 1] = size >> 3;
@@ -79,8 +86,25 @@ void bind_pixel_shader_regs(uint32* regs, uint32 ps) {
 }
 
 void bind_geometry_shader_regs(uint32* regs, uint32 gs) {
-    (void)regs;
-    (void)gs;  // TODO: geometry shaders
+    auto program = [&](uint32 start, uint32 ptr, uint32 sizeAt, uint32 rbuffer) {
+        uint32 size = ld32(gs + sizeAt), prog = ld32(gs + ptr);
+        if (!prog) prog = rbuffer_addr(gs + rbuffer, &size);
+        regs[start] = prog >> 8;
+        regs[start + 1] = size >> 3;
+    };
+    program(mmSQ_PGM_START_GS, GS_SHADER_PTR, GS_SHADER_SIZE, GS_RBUFFER);
+    program(mmSQ_PGM_START_VS, GS_COPY_PTR, GS_COPY_SIZE, GS_COPY_RBUFFER);
+    regs[mmSQ_PGM_RESOURCES_GS] = ld32(gs + GS_PGM_RESOURCES);
+    regs[mmSQ_PGM_RESOURCES_VS] = ld32(gs + GS_COPY_PGM_RESOURCES);
+    regs[mmVGT_GS_OUT_PRIM_TYPE] = ld32(gs + GS_OUT_PRIM_TYPE);
+    regs[Latte::REGADDR::VGT_GS_MODE] = ld32(gs + GS_MODE);
+    regs[mmPA_CL_VS_OUT_CNTL] = ld32(gs + GS_PA_CL_VS_OUT_CNTL);
+    regs[mmSQ_GS_VERT_ITEMSIZE] = ld32(gs + GS_VERT_ITEMSIZE);
+    regs[mmSQ_GSVS_RING_ITEMSIZE] = ld32(gs + GS_RING_ITEMSIZE);
+    regs[mmSPI_VS_OUT_CONFIG] = ld32(gs + GS_VS_OUT_CONFIG);
+    regs[mmVGT_STRMOUT_BUFFER_EN] = ld32(gs + GS_STRMOUT_BUFFER_EN);
+    const uint32 n = std::min<uint32>(ld32(gs + GS_VS_OUT_ID_COUNT), 10);
+    for (uint32 i = 0; i < n; i++) regs[mmSPI_VS_OUT_ID_0 + i] = ld32(gs + GS_VS_OUT_ID + 4 * i);
 }
 
 }  // namespace gx2

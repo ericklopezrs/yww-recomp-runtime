@@ -28,7 +28,7 @@ namespace gfxvk {
 template<class Slice, class Device>
 class UniformSnapshotCache {
 public:
-  static constexpr size_t slotCount = 34;
+  static constexpr size_t slotCount = 51;
   struct Counters {
     uint64_t lookups = 0, checks = 0, comparisons = 0, hits = 0;
     // Avoided allocation bytes, including the snapshot's minimum-size padding.

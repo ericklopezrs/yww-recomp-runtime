@@ -160,9 +160,9 @@ void before_draw(const uint32_t* r) {
     S.lastSmall = false;
 }
 
-void texture(bool vertex, uint32_t unit, Surface* s) {
+void texture(const char* stage, uint32_t unit, Surface* s) {
     if (!S.running || !s) return;
-    line("  texture %s%u %s", vertex ? "vs" : "ps", unit, describe(s).c_str());
+    line("  texture %s%u %s", stage, unit, describe(s).c_str());
     if (!S.sampled.insert({s, s->writeSeq}).second) return;
     char name[96];
     snprintf(name, sizeof name, "%04u-tex-%08X-%ux%u-seq%llu", S.draws, s->addr, s->width, s->height,
@@ -184,6 +184,7 @@ void draw(const Draw& d) {
          d.viewport[1], d.viewport[2], d.viewport[3], d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3],
          d.regs[Latte::REGADDR::DB_DEPTH_CONTROL], d.regs[Latte::REGADDR::CB_COLOR_CONTROL],
          d.regs[Latte::REGADDR::CB_BLEND0_CONTROL], d.regs[Latte::REGADDR::CB_TARGET_MASK]);
+    if (d.gs) line("  gs=%016llX", static_cast<unsigned long long>(d.gs->key));
     S.targets.clear();
     char name[96];
     for (unsigned i = 0; i < d.colors->size(); ++i)
@@ -204,8 +205,8 @@ void draw(const Draw& d) {
     S.lastSmall = true;
     snprintf(name, sizeof name, "%04u-regs.bin", n);
     write_file(name, d.regs, gx2::kNumRegs * sizeof(uint32_t));
-    for (const vk::Shader* shader : {d.vs, d.ps})
-        if (S.shaders.insert(shader->key).second) {
+    for (const vk::Shader* shader : {d.vs, d.ps, d.gs})
+        if (shader && S.shaders.insert(shader->key).second) {
             snprintf(name, sizeof name, "%016llX.glsl", static_cast<unsigned long long>(shader->key));
             write_file(name, shader->glsl.data(), shader->glsl.size());
         }
@@ -226,19 +227,20 @@ void draw(const Draw& d) {
         write_file(name, mem::ptr(d.indexAddr), d.count * (d.indexType == 1 || d.indexType == 9 ? 4u : 2u));
     }
     // only the blocks the shader reads: a stale register may point anywhere
-    for (const vk::Shader* shader : {d.vs, d.ps})
-        for (int i = 0; i < 16; ++i) {
+    for (const vk::Shader* shader : {d.vs, d.ps, d.gs})
+        for (int i = 0; shader && i < 16; ++i) {
             if (shader->mapping.uniformBuffersBindingPoint[i] < 0) continue;
-            const uint32_t base = shader->vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+            const uint32_t base = shader->vertex ? mmSQ_VTX_UNIFORM_BLOCK_START
+                                  : shader->geometry ? mmSQ_GS_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
             const uint32_t address = d.regs[base + i * 7], size = d.regs[base + i * 7 + 1] + 1;
             if (!address || size < 2) continue;
-            snprintf(name, sizeof name, "%04u-%s-block%d.bin", n, shader->vertex ? "vs" : "ps", i);
+            snprintf(name, sizeof name, "%04u-%s-block%d.bin", n, shader->vertex ? "vs" : shader->geometry ? "gs" : "ps", i);
             write_file(name, mem::ptr(address), std::min<uint32_t>(size, 4u << 10));
         }
 }
 
-void skipped(const char* reason) {
-    if (S.running) line("skipped draw: %s", reason);
+void skipped(const char* reason, uint32_t prim, uint32_t count) {
+    if (S.running) line("skipped draw: %s prim=%X count=%u", reason, prim, count);
 }
 
 void event(const char* format, ...) {

@@ -18,11 +18,11 @@ namespace framecap {
 void frame_boundary(bool requested);  // at each swap: ends a capture, starts one if requested
 bool active();
 void before_draw(const uint32_t* regs);  // writes the images the previous draws left pending
-void texture(bool vertex, uint32_t unit, Surface* surface);
+void texture(const char* stage, uint32_t unit, Surface* surface);
 struct Draw {
     const uint32_t* regs;
     uint32_t prim, count, indexType, indexAddr, baseVertex, instances;
-    const vk::Shader *vs, *ps;
+    const vk::Shader *vs, *ps, *gs;  // gs: null without a geometry shader
     const LatteFetchShader* fetch;
     const std::array<Surface*, 8>* colors;
     Surface* depth;
@@ -30,7 +30,7 @@ struct Draw {
     uint32_t scissor[4];
 };
 void draw(const Draw& draw);
-void skipped(const char* reason);
+void skipped(const char* reason, uint32_t prim, uint32_t count);
 void event(const char* format, ...);  // a copy or a clear, before it happens
 
 }  // namespace framecap

@@ -726,9 +726,9 @@ static ImageSourceScope image_source_scope(VkImageLayout layout, bool narrow) {
       return {VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
     case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-      // Current image consumers are VS/PS only. Add any future compute or
+      // Current image consumers are VS/PS/GS only. Add any future compute or
       // input-attachment consumers here before using this opt-in path for them.
-      return {VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      return {R.sampling_stages(),
               VK_ACCESS_SHADER_READ_BIT};
     default: break; // GENERAL/self-copy and unknown layouts remain conservative.
     }
@@ -2066,6 +2066,12 @@ static void init_device(std::vector<const char *> extensions,
   enabled.largePoints = available.largePoints;
   enabled.dualSrcBlend = available.dualSrcBlend;
   enabled.logicOp = available.logicOp;
+  {
+    const char* value = getenv("WWHD_VK_GEOMETRY_SHADERS");
+    const bool off = value && !strcmp(value, "0");
+    enabled.geometryShader = available.geometryShader && !off;
+    R.geometryShaderOff = off ? "WWHD_VK_GEOMETRY_SHADERS=0" : "this GPU has none (geometryShader)";
+  }
   enabled.vertexPipelineStoresAndAtomics = available.vertexPipelineStoresAndAtomics;
   R.enabledFeatures = enabled;
   VkPhysicalDeviceVulkan13Features f13{

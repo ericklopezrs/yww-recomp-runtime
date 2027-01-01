@@ -103,7 +103,7 @@ struct DiskBlob {
 };
 struct DiskShader {
     std::shared_ptr<const DiskBlob> blob;
-    bool vertex;
+    bool vertex;  // a geometry shader is stored as not vertex (queue_module)
     bool fromDisk = false, used = false;
     size_t record_bytes() const { return 20 + blob->source.size() + blob->words.size() * 4; }
 };
@@ -496,13 +496,13 @@ uint32_t key_verify_rate() {
     return rate;
 }
 uint64_t output_hash(const Shader& shader) {
-    uint64_t hash = hash_bytes(shader.glsl.data(), shader.glsl.size(), shader.vertex ? 0x5151 : 0xA2A2);
+    uint64_t hash = hash_bytes(shader.glsl.data(), shader.glsl.size(), shader.vertex ? 0x5151 : shader.geometry ? 0x6161 : 0xA2A2);
     hash = hash_bytes(&shader.mapping, sizeof shader.mapping, hash);
     hash = hash_bytes(&shader.uniforms, sizeof shader.uniforms, hash);
     return hash_bytes(&shader.descriptorRanks, sizeof shader.descriptorRanks, hash);
 }
 bool same_output(const Shader& a, const Shader& b) {
-    return a.vertex == b.vertex && a.glsl == b.glsl &&
+    return a.vertex == b.vertex && a.geometry == b.geometry && a.glsl == b.glsl &&
            !std::memcmp(&a.mapping, &b.mapping, sizeof a.mapping) &&
            !std::memcmp(&a.uniforms, &b.uniforms, sizeof a.uniforms) &&
            !std::memcmp(&a.descriptorRanks, &b.descriptorRanks, sizeof a.descriptorRanks);
@@ -514,9 +514,8 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
     if (!g_renderer || g_renderer->GetType() != RendererAPI::Vulkan) {
         shader.error = "Vulkan renderer was not selected before shader translation"; return false;
     }
-    if ((regs[Latte::REGADDR::VGT_GS_MODE] & 3) != 0) {
-        shader.error = "geometry shaders are not implemented by this Vulkan backend"; return false;
-    }
+    // the vertex shader before a geometry shader (ES); a pixel shader does not change
+    const bool exports = vertex && geometry_stage(regs);
     if (vertex && !fetch) { shader.error = "vertex shader has no fetch program"; return false; }
     LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
     LatteDecompilerOptions options;
@@ -526,7 +525,9 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
         if (!options.genericFetch && fallbacks++ < 32)
             fprintf(stderr, "[generic-fetch] vertex shader %08X: unsupported vertex format, translated for its fetch shader\n", address);
     }
-    options.useTFViaSSBO = vertex && regs[mmVGT_STRMOUT_EN];
+    options.usesGeometryShader = exports;
+    options.useTFViaSSBO = vertex && !exports && regs[mmVGT_STRMOUT_EN];
+    if (exports) packReplacement = false;
     options.strictMul = true;  // Cemu's default (accurate shader mul): MUL/MULADD give 0 for 0 * inf, as on the GPU
     uint64_t packBase=0;
     if(mods::cemu::has_shaders()) {
@@ -561,7 +562,7 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
     shader.glsl = shader.dec->strBuf_shaderSource->c_str();
     if (options.areaSampledTextures && ::gfx::area_sample::rewrite(shader.glsl, options.areaSampledTextures, false) <= 0)
         fprintf(stderr, "[vulkan] pixel shader %08X: area-sampled taps not applied\n", address);
-    if (vertex) {
+    if (vertex && !exports) {
         // Depth-only and shaded variants must rasterize identical positions.
         // Match Metal's [[invariant]] position output for multipass depth tests.
         auto main = shader.glsl.find("void main(");
@@ -662,14 +663,13 @@ bool generic_fetch_enabled() {
     return requested && genericFetchAllowed;
 }
 
-std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error) {
+static std::vector<uint32_t> compile_stage(const std::string& source, EShLanguage stage, std::string* error) {
     static std::once_flag init;
     static bool initialized = false;
     std::call_once(init, [] { initialized = glslang::InitializeProcess(); });
     if (error) error->clear();
     auto fail = [&](const std::string& reason) { if (error) *error = reason; return std::vector<uint32_t>{}; };
     if (!initialized) return fail("glslang initialization failed");
-    EShLanguage stage = vertex ? EShLangVertex : EShLangFragment;
     glslang::TShader shader(stage);
     const char* text = source.c_str();
     shader.setStrings(&text, 1);
@@ -688,6 +688,12 @@ std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::
     glslang::GlslangToSpv(*program.getIntermediate(stage), words, &options);
     if (words.empty()) return fail("glslang emitted empty SPIR-V");
     return words;
+}
+std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error) {
+    return compile_stage(source, vertex ? EShLangVertex : EShLangFragment, error);
+}
+std::vector<uint32_t> compile_geometry_glsl(const std::string& source, std::string* error) {
+    return compile_stage(source, EShLangGeometry, error);
 }
 
 DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResourceMapping& mapping,
@@ -732,14 +738,14 @@ DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResource
 
 struct SpirvJob : Job {
     std::string source, error;
-    bool vertex = false;
+    bool vertex = false, geometry = false;
     uint64_t key = 0;  // disk cache key of the source
     std::vector<uint32_t> words;
     double ms = 0;
     void run() override {
         const auto start = std::chrono::steady_clock::now();
         try {
-            words = compile_glsl(source, vertex, &error);
+            words = geometry ? compile_geometry_glsl(source, &error) : compile_glsl(source, vertex, &error);
         } catch (const std::exception& e) {
             words.clear();
             error = e.what();
@@ -758,7 +764,7 @@ uint64_t frameNow = 0;  // of the last translate or collect, for the disk cache'
 void finish_module(Shader& shader) {
     shader.pipelineId = shader.key;
     if (!shader.spirv.empty()) {
-        uint64_t module = hash_bytes(shader.spirv.data(), shader.spirv.size() * 4, shader.vertex ? 0x77 : 0x88);
+        uint64_t module = hash_bytes(shader.spirv.data(), shader.spirv.size() * 4, shader.vertex ? 0x77 : shader.geometry ? 0x66 : 0x88);
         module = hash_bytes(&shader.mapping, sizeof shader.mapping, module);
         bool shared = false;
         for (auto [it, end] = shadersByModule.equal_range(module); it != end; ++it)
@@ -811,6 +817,46 @@ void finish_spirv(Shader& shader, const SpirvJob& job, uint64_t frame) {
         }
     }
     finish_module(shader);
+}
+
+// The SPIR-V of a new translation: from the disk cache, from a worker (WWHD_VK_ASYNC_SHADERS) or compiled
+// here. Returns which, for the timing log. In the cache file geometry shaders are marked as pixel shaders,
+// the other value versions without them accept (they reject the whole file, and rewrite it, otherwise):
+// the key has the stage and the stored source is compared, so neither is taken for the other.
+const char* queue_module(Shader& shader, uint64_t frame) {
+    // Guest variants retain distinct metadata, but identical final GLSL shares
+    // compilation even with persistence disabled. Exact source checks collisions.
+    uint64_t spirvKey=cache_checksum(reinterpret_cast<const uint8_t*>(shader.glsl.data()),shader.glsl.size()) ^
+        cache_fingerprint() ^ (shader.vertex ? 0x9E3779B97F4A7C15ull : shader.geometry ? 0xA0761D6478BD642Full : 0xD1B54A32D192ED03ull);
+    auto cached=diskShaders.find(spirvKey);
+    if(cached!=diskShaders.end() && cached->second.vertex==shader.vertex && cached->second.blob->source==shader.glsl) {
+        cached->second.used=true;
+        shader.spirv=cached->second.blob->words;
+        if(cached->second.fromDisk) ++stats.diskHits;
+        else ++stats.spirvReuseHits;
+        finish_module(shader);
+        return "cached";
+    } else if (async::enabled()) {
+        shader.pipelineId = shader.key;  // until the module is known
+        auto job = std::make_shared<SpirvJob>();
+        job->source = shader.glsl;
+        job->vertex = shader.vertex;
+        job->geometry = shader.geometry;
+        job->key = spirvKey;
+        shader.pending = job;
+        pendingShaders.push_back(&shader);
+        async::submit(std::move(job));
+        return "queued";
+    } else {
+        SpirvJob job;
+        job.source = shader.glsl;
+        job.vertex = shader.vertex;
+        job.geometry = shader.geometry;
+        job.key = spirvKey;
+        job.run();
+        finish_spirv(shader, job, frame);
+        return "compiled";
+    }
 }
 }  // namespace
 
@@ -872,7 +918,8 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
         if (cacheLast) last = {regs, fetch, frame, stateGeneration, fsKey, primitive, shader};
         return shader;
     };
-    uint32_t start = vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS;
+    const bool exports = vertex && geometry_stage(regs);
+    uint32_t start = exports ? mmSQ_PGM_START_ES : vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS;
     uint32_t address = regs[start] << 8, size = regs[start + 1] << 3;
     if (!address || !size || size > 0x100000 || uint64_t(address) + size > 0x100000000ull) return nullptr;
     uint64_t base = program_hash(address, size, frame) ^ (vertex ? 0x1111 : 0x2222);
@@ -967,44 +1014,103 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     shader->key = key;
     if (shader->mapping.genericFetch) shader->fetchLayouts.push_back(layout);
     if (vertex && stime::enabled()) ++stime::vsShaders;
-    if (precord::enabled()) record_shader(*shader, regs, base ^ (vertex ? 0x1111 : 0x2222), size);
+    if (precord::enabled() && !exports) record_shader(*shader, regs, base ^ (vertex ? 0x1111 : 0x2222), size);
     shaders.emplace(key, std::move(owned));
     variants.emplace(key, shader);
     shadersByOutput.emplace(output, shader);
     remember(shader);
     const stime::Stamp glslDone = stime::now();
-    const char* spirvSource = "cached";
-    // Guest variants retain distinct metadata, but identical final GLSL shares
-    // compilation even with persistence disabled. Exact source checks collisions.
-    uint64_t spirvKey=cache_checksum(reinterpret_cast<const uint8_t*>(shader->glsl.data()),shader->glsl.size()) ^
-        cache_fingerprint() ^ (vertex ? 0x9E3779B97F4A7C15ull : 0xD1B54A32D192ED03ull);
-    auto cached=diskShaders.find(spirvKey);
-    if(cached!=diskShaders.end() && cached->second.vertex==vertex && cached->second.blob->source==shader->glsl) {
-        cached->second.used=true;
-        shader->spirv=cached->second.blob->words;
-        if(cached->second.fromDisk) ++stats.diskHits;
-        else ++stats.spirvReuseHits;
-        finish_module(*shader);
-    } else if (async::enabled()) {
-        spirvSource = "queued";
-        shader->pipelineId = shader->key;  // until the module is known
-        auto job = std::make_shared<SpirvJob>();
-        job->source = shader->glsl;
-        job->vertex = vertex;
-        job->key = spirvKey;
-        shader->pending = job;
-        pendingShaders.push_back(shader);
-        async::submit(std::move(job));
-    } else {
-        spirvSource = "compiled";
-        SpirvJob job;
-        job.source = shader->glsl;
-        job.vertex = vertex;
-        job.key = spirvKey;
-        job.run();
-        finish_spirv(*shader, job, frame);
-    }
+    const char* spirvSource = queue_module(*shader, frame);
     stime::translation(frame, vertex, address, key, timingStart, glslDone, stime::now(), spirvSource);
+    return shader;
+}
+
+namespace {
+// One program is drawn in few ways, so the key has every register its translation reads.
+std::unordered_map<uint64_t, Shader*> geometryShaders;
+}
+Shader* translate_geometry(const uint32_t* regs, const Shader& exportShader, uint64_t frame) {
+    if (frame != ~uint64_t{0}) frameNow = frame;
+    auto program = [&](uint32_t start, uint32_t& address, uint32_t& size) {
+        address = regs[start] << 8;
+        size = regs[start + 1] << 3;
+        return address && size && size <= 0x100000 && uint64_t(address) + size <= 0x100000000ull;
+    };
+    uint32_t address, size, copyAddress, copySize;
+    if (!exportShader.dec || !program(mmSQ_PGM_START_GS, address, size) ||
+        !program(mmSQ_PGM_START_VS, copyAddress, copySize)) return nullptr;
+    const uint64_t base = program_hash(address, size, frame) ^ 0x3333;
+    std::array<uint32_t, 11 + 2 + GPU7_PS_MAX_INPUTS + 10 + LATTE_NUM_MAX_TEX_UNITS> words;
+    size_t count = 0;
+    const uint64_t copyHash = program_hash(copyAddress, copySize, frame);
+    words[count++] = uint32_t(copyHash);
+    words[count++] = uint32_t(copyHash >> 32);
+    words[count++] = exportShader.dec->ringParameterCount;
+    words[count++] = regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F;
+    words[count++] = regs[mmVGT_GS_OUT_PRIM_TYPE];
+    words[count++] = regs[mmSQ_GS_VERT_ITEMSIZE];
+    words[count++] = regs[mmSQ_GSVS_RING_ITEMSIZE];
+    words[count++] = regs[mmVGT_STRMOUT_EN];
+    words[count++] = regs[REGADDR::PA_CL_VTE_CNTL] & 0x3F;
+    words[count++] = regs[REGADDR::PA_CL_CLIP_CNTL] & (1u << 19);
+    words[count++] = regs[mmSPI_PS_IN_CONTROL_0];
+    const uint32_t inputs = std::min<uint32_t>(regs[mmSPI_PS_IN_CONTROL_0] & 0x3F, GPU7_PS_MAX_INPUTS);
+    for (uint32_t i = 0; i < inputs; ++i) words[count++] = regs[mmSPI_PS_INPUT_CNTL_0 + i] & 0x14FFu;
+    for (uint32_t i = 0; i < 10; ++i) words[count++] = regs[mmSPI_VS_OUT_ID_0 + i];
+    for (uint32_t i = 0; i < LATTE_NUM_MAX_TEX_UNITS; ++i) {
+        const uint32_t* w = regs + REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS + i * 7;
+        words[count++] = (w[0] & 7) | (((w[4] >> 8) & 3) == 1 ? 8u : 0u);
+    }
+    const uint64_t key = hash_bytes(words.data(), count * sizeof(uint32_t), base);
+    if (auto it = geometryShaders.find(key); it != geometryShaders.end()) return it->second;
+
+    initialize_disk_cache();
+    auto owned = std::make_unique<Shader>();
+    Shader* shader = owned.get();
+    shader->key = shader->pipelineId = key;
+    shader->geometry = true;
+    auto fail = [&](const char* reason) {
+        shader->error = reason;
+        fprintf(stderr, "[vulkan] geometry shader %08X: %s\n", address, reason);
+        geometryShaders.emplace(key, shader);
+        shaders.emplace(key, std::move(owned));
+        return shader;
+    };
+    if (!g_renderer || g_renderer->GetType() != RendererAPI::Vulkan)
+        return fail("Vulkan renderer was not selected before shader translation");
+    if (regs[mmVGT_STRMOUT_EN]) return fail("stream-out from a geometry shader is not supported");
+    if ((regs[REGADDR::PA_CL_VTE_CNTL] & 0x15) != 0x15) return fail("window coordinates from a geometry shader are not supported");
+    LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
+    LatteDecompilerOptions options;
+    options.usesGeometryShader = true;
+    options.strictMul = true;
+    LatteDecompilerOutput_t output{};
+    LatteDecompiler_DecompileGeometryShader(base, const_cast<uint32_t*>(regs), ppc_ptr(address), size,
+        ppc_ptr(copyAddress), copySize, exportShader.dec->ringParameterCount, options, &output);
+    if (!output.shader || output.shader->hasError || !output.shader->strBuf_shaderSource) {
+        free_decompiler(output.shader);
+        return fail("Latte GLSL translation failed");
+    }
+    shader->dec = FinishDecompiledShader(output);
+    shader->mapping = output.resourceMappingVK;
+    shader->descriptorRanks = make_descriptor_rank_plan(shader->mapping, *shader->dec);
+    shader->uniforms = output.uniformOffsetsVK;
+    shader->glsl = shader->dec->strBuf_shaderSource->c_str();
+    // as for vertex shaders: the passes that draw the same thing must give the same depth
+    if (const auto main = shader->glsl.find("void main("); main != std::string::npos)
+        shader->glsl.insert(main, "invariant gl_Position;\n");
+    const uint64_t hash = output_hash(*shader);
+    for (auto [it, end] = shadersByOutput.equal_range(hash); it != end; ++it)
+        if (same_output(*it->second, *shader)) {
+            free_decompiler(shader->dec);
+            return geometryShaders.emplace(key, it->second).first->second;
+        }
+    shaders.emplace(key, std::move(owned));
+    geometryShaders.emplace(key, shader);
+    shadersByOutput.emplace(hash, shader);
+    queue_module(*shader, frame);
+    LOG("[vulkan] geometry shader %08X (key %016llX): primitive %u in, %u out", address,
+        (unsigned long long)key, regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F, regs[mmVGT_GS_OUT_PRIM_TYPE]);
     return shader;
 }
 
@@ -1167,7 +1273,8 @@ void pack_uniforms_into(const uint32_t* regs, const Shader& shader,
     auto put = [&](int offset, float value) { copy(offset, &value, sizeof value); };
     auto bitsf = [](uint32_t value) { float result; memcpy(&result, &value, 4); return result; };
     uint32_t aluBase = mmSQ_ALU_CONSTANT0_0 + (shader.vertex ? 0x400 : 0);
-    uint32_t blockBase = shader.vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+    uint32_t blockBase = shader.vertex ? mmSQ_VTX_UNIFORM_BLOCK_START
+                         : shader.geometry ? mmSQ_GS_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
     if (offsets.offset_remapped >= 0) {
         for (const auto& entry : shader.dec->list_remappedUniformEntries_register)
             copy(offsets.offset_remapped + entry.mappedIndexOffset, regs + aluBase + entry.indexOffset / 4, 16);
@@ -1219,6 +1326,7 @@ void clear_shader_cache() {
     for (auto& [key, shader] : shaders) free_decompiler(shader->dec);
     shaders.clear();
     variants.clear();
+    geometryShaders.clear();
     programUses.clear();
     shadersByOutput.clear();
     shadersByModule.clear();

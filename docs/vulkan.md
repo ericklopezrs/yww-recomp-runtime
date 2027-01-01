@@ -340,6 +340,24 @@ roughly 4,124 calls per frame in the saved scene while retaining fresh byte chec
 State memo differential QA passed 100,000 cases with UBSan. ASan could not run:
 a process sample showed a runtime initializer deadlock before `main`.
 
+## Geometry shaders
+
+With `VGT_GS_MODE` on, the vertex program runs as the export shader (ES), the geometry program reads what
+it wrote and the program in the vertex registers is a copy shader, which only says where each output goes.
+They become a Vulkan vertex and geometry stage; the pixel shader is the same as without one.
+
+- The two ring buffers are not emulated. ES outputs are an interface block. The geometry program starts
+  with the index of each vertex of its primitive where the GPU puts its ring offset, so any of them can be
+  read. Its ring writes set the outputs the copy shader maps that offset to.
+- `EMIT`, `CUT`, `EMIT_CUT` and loops are translated. In a loop the writes add a register to the offset,
+  which counts the vertices emitted; they are taken as writes to the current vertex.
+- Every input primitive except quads and rects, which Vulkan does not have. Those draws, and programs that
+  are not understood, are skipped with one line in the log. Stream-out from a geometry shader is skipped too.
+- Output stops at 1024 components per primitive, the amount every Vulkan device has. A shader that
+  declares more is cut there, and the log says to how many vertices.
+- Without the device's `geometryShader` feature, or with `WWHD_VK_GEOMETRY_SHADERS=0`, those draws are
+  skipped as before and the log says why.
+
 ## Preparing pipelines before playing (optional)
 
 `wwhd --prepare-shaders --game <dir>` builds, from the game's own files, pipelines the game is likely
@@ -349,7 +367,8 @@ material can name. They go into a `VkPipelineCache` of their own in
 shader and pipeline caches, and their limits, are untouched; without that folder nothing changes.
 Ctrl+C saves and the same command goes on from there. `--sample <n>` prepares about n of them and
 extrapolates time and size; `--verify` asks the driver, in a new process, whether prepared ones still
-need compiling.
+need compiling. Programs with a geometry shader are in the list too; on a folder prepared before they were,
+the command only adds them.
 
 The game uses them when `WWHD_VK_ASYNC_SHADERS=1` and `WWHD_VK_GENERIC_FETCH=1` (Vulkan 1.3) and logs
 `[prepared] N of M new pipelines came from the prepared cache`. A driver update empties them. The

@@ -79,6 +79,12 @@ struct GpuScopeToken { uint64_t generation=0; uint32_t index=UINT32_MAX; };
 struct Renderer {
  VkInstance instance=VK_NULL_HANDLE; VkPhysicalDevice physicalDevice=VK_NULL_HANDLE; VkDevice device=VK_NULL_HANDLE;
  VkPhysicalDeviceFeatures enabledFeatures{};
+ // The stages that sample a draw's textures
+ VkPipelineStageFlags sampling_stages() const {
+  return VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|
+      (enabledFeatures.geometryShader ? VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT : 0);
+ }
+ const char* geometryShaderOff="";  // why enabledFeatures.geometryShader is off, for the log
  bool pipelineCacheControl=false; // VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED usable
  bool dynamicRenderingKHR=false; // VK_KHR_dynamic_rendering (device older than Vulkan 1.3)
  bool portabilitySubset=false,imageViewSwizzle=true,imageViewReinterpretation=true;
@@ -178,7 +184,7 @@ struct PreparationJob : Job {
 namespace vk { struct Shader; }
 std::shared_ptr<PreparationJob> preparation_job(const uint32_t* regs,vk::Shader* vs,vk::Shader* ps,
     LatteFetchShader* fetch,VkPrimitiveTopology topology,const std::array<Surface*,8>& colors,Surface* depth,
-    VkPipelineCache cache,bool probeOnly);
+    VkPipelineCache cache,bool probeOnly,vk::Shader* gs=nullptr);
 // Only guest GX2Flush uses this asynchronous path. flush() remains a drain for
 // readbacks and renderer tools; final presentation also waits synchronously.
 void flush_async();

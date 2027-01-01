@@ -326,6 +326,11 @@ VkPrimitiveTopology primitive_topology(uint32_t prim) {
   case 3: case 0x12: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
   case 4: case 5: case 0x13: case 0x14: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
   case 6: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+  // only with a geometry shader
+  case 0xA: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY;
+  case 0xB: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+  case 0xC: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
+  case 0xD: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
   default: throw std::runtime_error("unsupported Vulkan primitive");
   }
 }
@@ -461,16 +466,22 @@ BindingTrimMetadata binding_trim_metadata(const uint32_t* r, vk::Shader* vs, con
      11) & 0xFFFF;
   return trim;
 }
+const char* stage_name(const vk::Shader& shader) { return shader.vertex ? "vs" : shader.geometry ? "gs" : "ps"; }
+// Set of the descriptor layouts, and the index of the per-stage caches
+size_t stage_index(const vk::Shader& shader) { return shader.vertex ? 0 : shader.geometry ? 2 : 1; }
+VkShaderStageFlagBits stage_bit(size_t index) {
+  return index == 0 ? VK_SHADER_STAGE_VERTEX_BIT : index == 1 ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_GEOMETRY_BIT;
+}
 // One vkCreateGraphicsPipelines call with everything it reads. pipeline() fills it on the render
 // thread; run() is there or on a worker (WWHD_VK_ASYNC_SHADERS). The object never moves, so the create
 // infos point into it. The shaders do not change once their SPIR-V is in.
 struct PipelineJob : Job {
   VkDevice device{};
   VkPipelineCache cache{};
-  const vk::Shader *vs = nullptr, *ps = nullptr;
+  const vk::Shader *vs = nullptr, *ps = nullptr, *gs = nullptr;
   VkPipelineLayout layout{};
-  VkShaderModule modules[2]{};
-  VkPipelineShaderStageCreateInfo stages[2]{};
+  VkShaderModule modules[3]{};  // vertex, pixel, geometry
+  VkPipelineShaderStageCreateInfo stages[3]{};
   uint32_t stageCount = 0;
   std::vector<VkVertexInputBindingDescription> bindings;
   std::vector<VkVertexInputAttributeDescription> attributes;
@@ -565,7 +576,7 @@ struct Pipeline {
   std::shared_ptr<PipelineJob> job;  // set while a worker builds it
   VkPipeline pipeline{};
   VkPipelineLayout layout{};
-  VkDescriptorSetLayout sets[2]{};
+  VkDescriptorSetLayout sets[3]{};
   bool dynamicUniforms = false;
   const LatteFetchShader* trimFetch = nullptr;
   const vk::Shader* trimVertex = nullptr;
@@ -585,7 +596,7 @@ uint32_t generic_fetch_dummy_binding() {
 // of absent attachments) does not make a new pipeline. Fixed size, compared with memcmp.
 constexpr uint32_t kMaxPipelineStrides = 16;
 struct PipelineKey {
-  uint64_t vs = 0, ps = 0, fetch = 0;
+  uint64_t vs = 0, ps = 0, gs = 0, fetch = 0;
   uint32_t topology = 0, colorControl = 0, targetMask = 0, depthControl = 0;
   uint32_t stencilMask = 0, stencilMaskBack = 0, raster = 0, clip = 0;
   std::array<uint32_t, 3> depthBias{};
@@ -615,12 +626,13 @@ struct PipelineKeyHash {
 };
 static_assert(sizeof(PipelineKey) % 8 == 0);
 std::unordered_map<PipelineKey, Pipeline, PipelineKeyHash> pipelines;
-PipelineKey pipeline_key(const uint32_t* r, const vk::Shader* vs, const vk::Shader* ps,
+PipelineKey pipeline_key(const uint32_t* r, const vk::Shader* vs, const vk::Shader* ps, const vk::Shader* gs,
                          const LatteFetchShader* fs, VkPrimitiveTopology topology,
                          const std::array<Surface*, 8>& colors, const Surface* depth) {
   PipelineKey key;
   key.vs = vs->pipelineId;
   key.ps = ps ? ps->pipelineId : 0;
+  key.gs = gs ? gs->pipelineId : 0;
   key.reserved = ps ? 0 : 1; // rasterizer discarded for stream-out
   key.fetch = fs->vkPipelineHashFragment;
   key.topology = uint32_t(topology);
@@ -707,13 +719,14 @@ void PipelineJob::run() try {
     // Pixel shader inputs that this vertex shader does not write (the Latte
     // translation declares every input of the pixel shader): read as zero.
     std::string glsl = ps->glsl;
+    const std::string& outputs = (gs ? gs : vs)->glsl;
     size_t replaced = 0;
     for (size_t at = 0; (at = glsl.find("layout(location = ", at)) != std::string::npos;) {
       size_t end = glsl.find(';', at);
       size_t name = glsl.find("in vec4 passParameterSem", at);
       if (end == std::string::npos || name == std::string::npos || name > end) { at++; continue; }
       std::string var = glsl.substr(name + 8, end - name - 8);
-      if (vs->glsl.find("out vec4 " + var + ";") == std::string::npos) {
+      if (outputs.find("out vec4 " + var + ";") == std::string::npos) {
         std::string zero = "const vec4 " + var + " = vec4(0.0)";
         glsl.replace(at, end - at, zero);
         at += zero.size();
@@ -751,11 +764,11 @@ void PipelineJob::run() try {
         int(result), (unsigned long long)vs->key, (unsigned long long)(ps ? ps->key : 0));
     std::error_code captureDirError;  // this path must not throw: it replaces a crash
     std::filesystem::create_directories("captures", captureDirError);
-    for (const auto *shader : {vs, ps}) {
+    for (const auto *shader : {vs, ps, gs}) {
       if (!shader) continue;
       char name[96];
       snprintf(name, sizeof name, "captures/pipeline-failed-%s-%016llX",
-               shader->vertex ? "vs" : "ps", (unsigned long long)shader->key);
+               stage_name(*shader), (unsigned long long)shader->key);
       if (FILE *f = fopen((std::string(name) + ".glsl").c_str(), "wb")) {
         fwrite(shader->glsl.data(), 1, shader->glsl.size(), f);
         fclose(f);
@@ -905,12 +918,13 @@ bool redrawn_every_frame(const std::array<Surface*, 8>& colors, Surface* depth, 
 std::shared_ptr<PipelineJob> build_pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
                                             LatteFetchShader *fs, VkPrimitiveTopology topology,
                                             const std::array<Surface *, 8> &colors, Surface *depth,
-                                            Pipeline &p, double &modulesMs);
+                                            Pipeline &p, double &modulesMs, vk::Shader *gs);
 Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
                    LatteFetchShader *fs, VkPrimitiveTopology topology,
-                   const std::array<Surface *, 8> &colors, Surface *depth, bool mayDefer) {
+                   const std::array<Surface *, 8> &colors, Surface *depth, bool mayDefer,
+                   vk::Shader *gs = nullptr) {
   if(preparation_stats_enabled())++R.cpuPreparation.pipelineLookups;
-  const PipelineKey key = pipeline_key(r, vs, ps, fs, topology, colors, depth);
+  const PipelineKey key = pipeline_key(r, vs, ps, gs, fs, topology, colors, depth);
   if (lastPipelineLookup.device != R.device || pipelines.empty()) {
     lastPipelineLookup = {};
     pipelineLookaside = {};
@@ -937,10 +951,10 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
   stime::PipelineTimer timing{R.frame, vs->key, ps ? ps->key : 0, vs->pipelineId};
   Pipeline p;
   double modulesMs = 0;
-  const auto job = build_pipeline(r, vs, ps, fs, topology, colors, depth, p, modulesMs);
+  const auto job = build_pipeline(r, vs, ps, fs, topology, colors, depth, p, modulesMs, gs);
   timing.modules = modulesMs;
   PipelineJob& J = *job;
-  if (precord::enabled()) record_pipeline(J);
+  if (precord::enabled() && !gs) record_pipeline(J);
   // Compiled before playing: built at once, and the game's own cache is left as it is.
   if (R.preparedCache && R.pipelineCacheControl) {
     J.cache = R.preparedCache;
@@ -978,7 +992,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
 std::shared_ptr<PipelineJob> build_pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
                                             LatteFetchShader *fs, VkPrimitiveTopology topology,
                                             const std::array<Surface *, 8> &colors, Surface *depth,
-                                            Pipeline &p, double &modulesMs) {
+                                            Pipeline &p, double &modulesMs, vk::Shader *gs) {
   std::array<VkFormat, 8> formats{};
   uint32_t ncolor = 0;
   for (int i = 0; i < 8; i++) {
@@ -990,7 +1004,7 @@ std::shared_ptr<PipelineJob> build_pipeline(const uint32_t *r, vk::Shader *vs, v
   const auto job = std::make_shared<PipelineJob>();
   PipelineJob& J = *job;
   J.formats = formats;
-  vk::Shader *shaders[] = {vs, ps};
+  vk::Shader *shaders[] = {vs, ps, gs};  // by set
   uint32_t uniformBindings = 0;
   for (auto *shader : shaders) {
     if (!shader) continue;
@@ -1005,7 +1019,7 @@ std::shared_ptr<PipelineJob> build_pipeline(const uint32_t *r, vk::Shader *vs, v
   const auto uniformType = p.dynamicUniforms
       ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
       : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-  const int stageCount = ps ? 2 : 1;
+  const int stageCount = gs ? 3 : ps ? 2 : 1;
   for (int st = 0; st < stageCount; st++) {
     auto &m = shaders[st]->mapping;
     std::vector<VkDescriptorSetLayoutBinding> b;
@@ -1013,7 +1027,7 @@ std::shared_ptr<PipelineJob> build_pipeline(const uint32_t *r, vk::Shader *vs, v
       if (i >= 0)
         b.push_back(
             {uint32_t(i), t, 1,
-             VkShaderStageFlags(st ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT),
+             VkShaderStageFlags(stage_bit(size_t(st))),
              nullptr});
     };
     add(m.uniformVarsBufferBindingPoint, uniformType);
@@ -1050,8 +1064,7 @@ std::shared_ptr<PipelineJob> build_pipeline(const uint32_t *r, vk::Shader *vs, v
     vk_check(vkCreateShaderModule(R.device, &mc, nullptr, &modules[i]),
              "shader module");
     stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    stages[i].stage =
-        i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+    stages[i].stage = stage_bit(size_t(i));
     stages[i].module = modules[i];
     stages[i].pName = "main";
   }
@@ -1307,6 +1320,7 @@ std::shared_ptr<PipelineJob> build_pipeline(const uint32_t *r, vk::Shader *vs, v
   J.cache = R.pipelineCache;
   J.vs = vs;
   J.ps = ps;
+  J.gs = gs;
   J.layout = p.layout;
   J.stageCount = stageCount;
   return job;
@@ -1715,8 +1729,10 @@ void report_feedback_stats() {
       (unsigned long long)t.compressed,(unsigned long long)t.saturated);
   feedbackStats={};previousFrame=R.frame;
 }
+// scratch: the retained image to use, the pixel shader's units first, then the vertex shader's
+constexpr uint32_t kNoFeedbackReuse = UINT32_MAX;
 VkImageView feedback_view(Surface *source, const uint32_t *textureWords,
-                          bool vertex, uint32_t unit, FeedbackStatsProbe* probe) {
+                          uint32_t unit, uint32_t scratch, FeedbackStatsProbe* probe) {
   if(probe) {
     const bool duplicate=probe->observe(*source);
     const uint64_t texels=feedback_texels(*source);
@@ -1735,9 +1751,7 @@ VkImageView feedback_view(Surface *source, const uint32_t *textureWords,
   }();
   Surface temporary;
   Surface* copy = &temporary;
-  FeedbackScratch* slot = reuse && unit < kFeedbackUnitsPerStage
-      ? &feedbackScratch[(vertex ? kFeedbackUnitsPerStage : 0) + unit]
-      : nullptr;
+  FeedbackScratch* slot = reuse && scratch < feedbackScratch.size() ? &feedbackScratch[scratch] : nullptr;
   // Device recreation is not a supported lifecycle today; refuse to reuse or
   // retire foreign handles if a caller nevertheless changes the device.
   if (slot && slot->surface.image && slot->device != R.device) slot = nullptr;
@@ -1840,9 +1854,7 @@ VkImageView feedback_view(Surface *source, const uint32_t *textureWords,
                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions.size(),
                  regions.data());
   if(R.gpuPassTimestampsEnabled) gpu_end_feedback_scope(feedbackTiming);
-  transition_image(copy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                   VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+  transition_image(copy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, R.sampling_stages(),
                    VK_ACCESS_SHADER_READ_BIT);
   VkImageView view = sampled_texture_view(copy, textureWords);
   destroy_surface_image(&temporary); // Temporary snapshots remain fence-retired.
@@ -1928,7 +1940,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
     const auto b = cached ? cachedSlice
         : reuseUniforms
         ? uniformCache.get(R.device, R.submissionGeneration,
-                           (sh->vertex ? 0 : 17) + logicalSlot, bytes, size,
+                           stage_index(*sh) * 17 + logicalSlot, bytes, size,
                            R.uploadReadsDirect, fresh)
         : fresh(bytes, size);
     if (reuseUniforms && preparation_stats_enabled()) {
@@ -1961,8 +1973,8 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
   };
   // CPU-only scratch supplies an immutable upload slice below.
   // Separate stages retain capacity without retaining guest payload contents.
-  static thread_local std::array<std::vector<uint8_t>, 2> supportScratch;
-  auto& supportUniforms = supportScratch[sh->vertex ? 0 : 1];
+  static thread_local std::array<std::vector<uint8_t>, 3> supportScratch;
+  auto& supportUniforms = supportScratch[stage_index(*sh)];
   if (m.uniformVarsBufferBindingPoint >= 0) {
     const size_t capacity=preparation_stats_enabled()?supportUniforms.capacity():0;
     vk::pack_uniforms_into(r, *sh, supportUniforms, sx, sy);
@@ -1977,8 +1989,8 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
   }
   else
     supportUniforms.clear();
-  uint32_t block =
-      sh->vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+  const uint32_t block = sh->vertex ? mmSQ_VTX_UNIFORM_BLOCK_START
+      : sh->geometry ? mmSQ_GS_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
   for (int i = 0; i < 16; i++)
     if (m.uniformBuffersBindingPoint[i] >= 0) {
       uint32_t addr = r[block + i * 7];
@@ -1991,8 +2003,8 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
       if (addr) rprof::guest_read(rprof::kUpUbo, addr, size);
     }
   rprof::mark(rprof::kUniforms);
-  uint32_t texbase = sh->vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS
-                                : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS;
+  const uint32_t texbase = sh->vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS
+      : sh->geometry ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS;
   for (int i = 0; i < sh->dec->textureUnitListCount; i++) {
     uint32_t unit = sh->dec->textureUnitList[i];
     if (unit >= LATTE_NUM_MAX_TEX_UNITS)
@@ -2007,7 +2019,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
     if (imageCount >= imageInfos.size())
       throw std::runtime_error("stage image descriptor capacity exceeded");
     const uint32_t* samplerWords = r + REGADDR::SQ_TEX_SAMPLER_WORD0_0 +
-                                    ((sh->vertex ? 18 : 0) + samplerId) * 3;
+                                    ((sh->vertex ? 18 : sh->geometry ? 36 : 0) + samplerId) * 3;
     auto &info = imageInfos[imageCount++];
     auto &write = appendWrite(rankPlan.textures[unit]);
     write.dstBinding = binding;
@@ -2021,7 +2033,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
       if (reports < 8) {
         ++reports;
         LOG("[vulkan] unbound sampled image frame=%llu stage=%s shader=%016llX unit=%u binding=%d action=%s",
-            (unsigned long long)(R.frame + 1), sh->vertex ? "vs" : "ps",
+            (unsigned long long)(R.frame + 1), stage_name(*sh),
             (unsigned long long)sh->key, unit, binding, supported ? "null-descriptor" : "skip-draw");
       }
       if (!supported) return {};
@@ -2032,7 +2044,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
       continue;
     }
     upload_surface(s);
-    framecap::texture(sh->vertex, unit, s);
+    framecap::texture(stage_name(*sh), unit, s);
     int scaleOffset = sh->uniforms.offset_texScale[unit];
     if (scaleOffset >= 0 && size_t(scaleOffset) + 8 <= supportUniforms.size()) {
       const float scale[] = {s->sx, s->sy};
@@ -2043,12 +2055,12 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
       if (color && s->image == color->image)
         aliases = true;
     VkImageView sampledView =
-        aliases ? feedback_view(s, words, sh->vertex, unit, feedbackProbe)
+        aliases ? feedback_view(s, words, unit, sh->geometry || unit >= kFeedbackUnitsPerStage ? kNoFeedbackReuse
+                                    : sh->vertex ? unit + kFeedbackUnitsPerStage : unit,
+                                feedbackProbe)
                 : sampled_texture_view(s, words);
     if (!aliases)
-      transition_image(s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      transition_image(s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, R.sampling_stages(),
                        VK_ACCESS_SHADER_READ_BIT);
     info = {sampler(samplerWords, sh->dec->textureUsesDepthCompare[unit],
                    s->fmt.kind != FormatInfo::FLOAT,
@@ -2059,7 +2071,7 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
       LOG("[vk] frame=%llu draw=%llu sample stage=%s unit=%u binding=%d encodedBase=%08X "
           "addr=%08X surface=%p gx2fmt=%X vkfmt=%u guest=%ux%u image=%ux%u scale=%.3fx%.3f "
           "gpuWritten=%u writeSeq=%llu feedback=%u words=%08X,%08X,%08X,%08X,%08X,%08X,%08X",
-          static_cast<unsigned long long>(R.frame + 1), drawId, sh->vertex ? "vs" : "ps",
+          static_cast<unsigned long long>(R.frame + 1), drawId, stage_name(*sh),
           unit, binding, words[2] << 8, s->addr, static_cast<void*>(s), s->format,
           unsigned(s->fmt.pixel), s->width, s->height, s->extent.width, s->extent.height,
           s->sx, s->sy, unsigned(s->gpuWritten), static_cast<unsigned long long>(s->writeSeq),
@@ -2110,14 +2122,14 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
   // itself is reusable. Pool reset/slot activation invalidates every old set.
   static uint64_t cacheGeneration = ~uint64_t{0};
   static SubmissionDescriptorCache descriptorCache;
-  static LastDescriptorSet lastDescriptors[2];
+  static LastDescriptorSet lastDescriptors[3];
   if (cacheGeneration != R.submissionGeneration) {
     descriptorCache.clear();
-    lastDescriptors[0] = {}; lastDescriptors[1] = {};
+    for (auto& last : lastDescriptors) last = {};
     cacheGeneration = R.submissionGeneration;
   }
   ++R.descriptorLookups;
-  auto &last = lastDescriptors[sh->vertex ? 0 : 1];
+  auto &last = lastDescriptors[stage_index(*sh)];
   if (descriptor_matches(last, layout, writes.data(), writeCount)) {
     ++R.descriptorCacheHits;
     ++R.descriptorFastHits;
@@ -2380,10 +2392,10 @@ struct OneOffPipeline : PreparationJob {
 std::shared_ptr<PreparationJob> preparation_job(const uint32_t* r, vk::Shader* vs, vk::Shader* ps,
                                                 LatteFetchShader* fs, VkPrimitiveTopology topology,
                                                 const std::array<Surface*, 8>& colors, Surface* depth,
-                                                VkPipelineCache cache, bool probeOnly) {
+                                                VkPipelineCache cache, bool probeOnly, vk::Shader* gs) {
   auto one = std::make_shared<OneOffPipeline>();
   double modulesMs = 0;
-  one->job = build_pipeline(r, vs, ps, fs, topology, colors, depth, one->layouts, modulesMs);
+  one->job = build_pipeline(r, vs, ps, fs, topology, colors, depth, one->layouts, modulesMs, gs);
   one->job->cache = cache;
   one->probeOnly = probeOnly;
   return one;
@@ -2470,7 +2482,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
         r[REGADDR::PA_CL_CLIP_CNTL], r[REGADDR::CB_TARGET_MASK], r[REGADDR::DB_DEPTH_CONTROL]);
   framecap::before_draw(r);
   auto skipped = [&](const char *reason) {
-    framecap::skipped(reason);
+    framecap::skipped(reason, prim, count);
     if (trace)
       LOG("[vk] frame=%llu draw=%llu skipped=%s cb0=%08X", frame, drawId,
           reason, r[mmCB_COLOR0_BASE]);
@@ -2497,8 +2509,25 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     }
     return skipped("rasterizer-disabled");
   }
-  if (streamOutWritten && r[mmVGT_STRMOUT_EN]) {
-    // The separate stream-out submission already ran the vertex exports.
+  const bool geometry = vk::geometry_stage(r);
+  if (geometry) {
+    if (!R.enabledFeatures.geometryShader) {
+      static bool logged = false;
+      if (!logged) logged = true, LOG("[vulkan] draws with a geometry shader are skipped: %s", R.geometryShaderOff);
+      return skipped("geometry-shader-unsupported");
+    }
+    // Vulkan has no quads or rects, and splitting them would run the geometry shader twice for each
+    if (!((prim >= 1 && prim <= 6) || (prim >= 0xA && prim <= 0xD) || prim == 0x12)) {
+      static bool logged = false;
+      if (!logged) logged = true, LOG("[vulkan] draws of primitive %X with a geometry shader are skipped", prim);
+      return skipped("geometry-shader-primitive");
+    }
+  } else if (prim >= 0xA && prim <= 0xD) {
+    return skipped("adjacency-primitive");
+  }
+  if ((streamOutWritten || geometry) && r[mmVGT_STRMOUT_EN]) {
+    // The separate stream-out submission already ran the vertex exports (those of a geometry shader
+    // are not captured: "geometry-stage" above).
     static thread_local std::array<uint32_t, gx2::kNumRegs> rasterRegs;
     std::copy_n(r, rasterRegs.size(), rasterRegs.begin());
     rasterRegs[mmVGT_STRMOUT_EN] = 0;
@@ -2523,7 +2552,10 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   if (vs && vs->mapping.tfStorageBindingPoint >= 0) return skipped("stream-out-unavailable");
   auto *ps = vk::translate(r, false, fs, fsKey, R.frame, g_shader_state_gen);
   rprof::mark(rprof::kShader);
-  if (precord::enabled() && vs && ps) precord::note_pair(vs->key, ps->key);
+  auto *gs = geometry && vs && vs->error.empty() ? vk::translate_geometry(r, *vs, R.frame) : nullptr;
+  if (geometry && (!gs || (!gs->ready() && !gs->pending) || !vs->error.empty()))
+    return skipped("geometry-shader-unavailable");  // logged when it was translated
+  if (precord::enabled() && !gs && vs && ps) precord::note_pair(vs->key, ps->key);
   if (!ps || (!ps->ready() && !ps->pending)) {
     if (trace) {
       LOG("[vk] frame=%llu draw=%llu unavailable-ps vs=%s ps=%s", frame, drawId,
@@ -2609,6 +2641,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     case 4: case 5: case 0x13: case 0x14:
       topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
     case 6: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
+    case 0xA: case 0xB: case 0xC: case 0xD: topology = primitive_topology(prim); break;
     default: throw std::runtime_error("unsupported Vulkan primitive");
     }
     vk::convert_indices(indexAddr ? mem::ptr(indexAddr) : nullptr, prim, count,
@@ -2677,6 +2710,9 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     for (uint32_t i = 0; i < count; i++)
       indices.push_back(idx(i));
     indices.push_back(idx(0));
+    break;
+  case 0xA: case 0xB: case 0xC: case 0xD:
+    topology = primitive_topology(prim);
     break;
   default:
     throw std::runtime_error("unsupported Vulkan primitive");
@@ -2751,12 +2787,13 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     mayDefer = false;
     return true;
   };
-  if (vs->pending || ps->pending) {
+  const auto pending = [&] { return vs->pending || ps->pending || (gs && gs->pending); };
+  if (pending()) {
     if (mayDefer) {
-      for (auto* shader : {vs, ps})
-        if (!vk::poll_spirv(*shader) && !load && short_wait(*vk::spirv_job(*shader)))
+      for (auto* shader : {vs, ps, gs})
+        if (shader && !vk::poll_spirv(*shader) && !load && short_wait(*vk::spirv_job(*shader)))
           vk::poll_spirv(*shader);
-      if ((vs->pending || ps->pending) && !keep()) {
+      if (pending() && !keep()) {
         ++async::counters.skippedSpirv;
         return skipped("shader-pending");
       }
@@ -2764,11 +2801,13 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     if (!mayDefer) {
       vk::wait_spirv(*vs);
       vk::wait_spirv(*ps);
+      if (gs) vk::wait_spirv(*gs);
     }
+    if (gs && !(gs->ready() && vs->ready())) return skipped("geometry-shader-unavailable");
     if (!ps->ready()) return skipped("pixel-shader-unavailable");
     if (!vs->ready()) throw std::runtime_error("Vulkan shader translation failed: " + vs->error);
   }
-  auto &p = pipeline(r, vs, ps, fs, topology, colors, depth, mayDefer);
+  auto &p = pipeline(r, vs, ps, fs, topology, colors, depth, mayDefer, gs);
   rprof::mark(rprof::kPipeline);
   if (p.job && !load && (short_wait(*p.job) || keep())) settle(p, mayDefer);
   if (!p.pipeline) {
@@ -2786,6 +2825,11 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   if (!vres.set) return skipped("unbound-vertex-sampled-image");
   auto pres = bind_stage(r, ps, p.sets[1], p.dynamicUniforms, sx, sy, colors, depth, probe, drawId);
   if (!pres.set) return skipped("unbound-pixel-sampled-image");
+  StageResources gres;
+  if (gs) {
+    gres = bind_stage(r, gs, p.sets[2], p.dynamicUniforms, sx, sy, colors, depth, probe, drawId);
+    if (!gres.set) return skipped("unbound-geometry-sampled-image");
+  }
   // Texture uploads, feedback copies, and sampling transitions above may have
   // ended the previous pass. Reuse only its exact active attachment set.
   bool reusePass = R.rendering && R.passTracked && R.passColors == colors &&
@@ -2898,11 +2942,13 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     state.pipeline = p.pipeline;
   }
   bind_generic_fetch(cmd, p, vs, *fs);
-  VkDescriptorSet sets[] = {vres.set, pres.set};
-  std::array<uint32_t, 34> dynamicOffsets{};
+  VkDescriptorSet sets[] = {vres.set, pres.set, gres.set};
+  std::array<uint32_t, 51> dynamicOffsets{};
   std::copy_n(vres.dynamicOffsets.begin(), vres.dynamicOffsetCount, dynamicOffsets.begin());
   std::copy_n(pres.dynamicOffsets.begin(), pres.dynamicOffsetCount,
               dynamicOffsets.begin() + vres.dynamicOffsetCount);
+  const uint32_t pairOffsets = vres.dynamicOffsetCount + pres.dynamicOffsetCount;
+  std::copy_n(gres.dynamicOffsets.begin(), gres.dynamicOffsetCount, dynamicOffsets.begin() + pairOffsets);
   static const bool skipRedundantBinds = [] {
     const char* e=std::getenv("WWHD_VK_SKIP_REDUNDANT_BINDS");
     return e && !std::strcmp(e,"1");
@@ -2921,7 +2967,12 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     R.cpuPreparation.descriptorBindCalls+=bind.count!=0;
     R.cpuPreparation.descriptorSkippedSets+=2-bind.count;
   }
-  if(bind.count)
+  if(gs) {
+    // rare, and another layout: bind everything, and remember nothing for the next draw
+    state.descriptorProbe={};
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,p.layout,0,3,sets,
+        pairOffsets+gres.dynamicOffsetCount,dynamicOffsets.data());
+  } else if(bind.count)
     vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,p.layout,
         bind.first,bind.count,sets+bind.first,bind.offsetCount,
         dynamicOffsets.data()+bind.offsetBegin);
@@ -2977,7 +3028,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
         static_cast<unsigned long long>(ps->key), r[REGADDR::CB_COLOR_CONTROL],
         r[REGADDR::CB_BLEND0_CONTROL]);
   if (framecap::active())
-    framecap::draw({r, prim, count, indexType, indexAddr, baseVertex, instances, vs, ps, fs, &colors, depth,
+    framecap::draw({r, prim, count, indexType, indexAddr, baseVertex, instances, vs, ps, gs, fs, &colors, depth,
                     {vp.x, vp.y, vp.width, vp.height}, {x, y, sc.extent.width, sc.extent.height}});
   if (!state.scissorValid || state.scissor.offset.x != sc.offset.x ||
       state.scissor.offset.y != sc.offset.y ||

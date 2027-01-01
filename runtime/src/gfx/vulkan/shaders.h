@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 
 struct LatteFetchShader;
@@ -21,12 +22,13 @@ struct DescriptorRankPlan {
 DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResourceMapping& mapping,
                                              const LatteDecompilerShader& shader);
 // Metadata uses the decompiler's original binding numbers and std140 byte offsets.
-// Vertex descriptors occupy set 0, pixel descriptors set 1. Device modules are
+// Vertex descriptors occupy set 0, pixel descriptors set 1, geometry set 2. Device modules are
 // created by the draw backend; this cache owns only translation and SPIR-V.
 struct Shader {
     uint64_t key = 0;
     uint64_t pipelineId = 0;  // equal for shaders with identical SPIR-V and resource mapping
     bool vertex = false;
+    bool geometry = false;    // neither: a pixel shader
     LatteDecompilerShader* dec = nullptr;
     LatteDecompilerShaderResourceMapping mapping;
     DescriptorRankPlan descriptorRanks;
@@ -52,6 +54,13 @@ bool generic_fetch_enabled();
 LatteFetchShader* get_fetch_shader(const uint32_t* regs, uint64_t* keyOut, uint64_t frame = ~uint64_t{0});
 Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetchShader, uint64_t fsKey,
     uint64_t frame = ~uint64_t{0}, uint64_t stateGeneration = ~uint64_t{0});
+// Geometry shaders (VGT_GS_MODE on). The GPU runs the vertex shader as "ES", which writes a ring that the
+// geometry shader reads; it writes another one, and the program in the vertex shader's registers only
+// copies that to the exports. Here the stages are native: translate(vertex) then gives the ES program with
+// the ring as its outputs, and this gives the geometry shader with the copy program's exports as its own,
+// placed as a vertex shader's would be. The pixel shader is the same as without a geometry shader.
+inline bool geometry_stage(const uint32_t* regs) { return (regs[Latte::REGADDR::VGT_GS_MODE] & 3) != 0; }
+Shader* translate_geometry(const uint32_t* regs, const Shader& exportShader, uint64_t frame = ~uint64_t{0});
 // With WWHD_VK_ASYNC_SHADERS, translate() may return a shader whose SPIR-V is still being compiled.
 // poll_spirv takes the result if there is one and returns false while there is none; wait_spirv
 // blocks until there is. collect_spirv takes every finished result (the disk cache needs them even
@@ -86,6 +95,7 @@ bool shader_cache_dirty();
 uint64_t shader_cache_changed_frame();
 bool save_shader_cache();
 std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error = nullptr);
+std::vector<uint32_t> compile_geometry_glsl(const std::string& source, std::string* error = nullptr);
 // Caller-owned CPU scratch; all active bytes are freshly zeroed and packed.
 void pack_uniforms_into(const uint32_t* regs, const Shader& shader,
     std::vector<uint8_t>& data, float scaleX = 1.0f, float scaleY = 1.0f);
